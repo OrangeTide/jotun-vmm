@@ -20,6 +20,7 @@
 #include "elfload.h"
 #include "fmt.h"
 #include "mem.h"
+#include "net.h"
 #include "ns.h"
 #include "p9.h"
 #include "random.h"
@@ -189,6 +190,7 @@
 #define LERR_NOTTY  25
 #define LERR_NOSYS  38
 #define LERR_NOENT  2
+#define LERR_IO     5           /* EIO */
 #define LERR_NXIO   6           /* ENXIO: no driver behind a device or socket node */
 #define LERR_ROFS   30
 #define LERR_PIPE   32          /* EPIPE: write to a pipe with no readers */
@@ -400,6 +402,7 @@ enum fd_kind {
     FD_EPOLL,                   /* an epoll instance */
     FD_EVENTFD,                 /* an eventfd counter */
     FD_SOCK,                    /* an AF_UNIX socket endpoint */
+    FD_INET,                    /* an AF_INET TCP/UDP socket endpoint */
     FD_PROC,                    /* a synthetic /proc file snapshot */
     FD_TIMERFD,                 /* a timerfd expiration counter */
 };
@@ -655,9 +658,15 @@ static struct leventfd eventfds[EVENTFD_MAX];
 #define USOCK_BUF       16384           /* per-direction stream buffer */
 #define USOCK_BACKLOG   64              /* pending connections a listener holds */
 #define USOCK_PATHMAX   108             /* sun_path */
+#define USOCK_MAXFDS    16              /* max in-flight SCM_RIGHTS fds */
 #define SHUT_RD         0
 #define SHUT_WR         1
 #define SHUT_RDWR       2
+#define SOL_SOCKET      1
+#define SCM_RIGHTS      1
+#define MSG_CTRUNC      0x8
+#define MSG_DONTWAIT    0x40
+#define MSG_CMSG_CLOEXEC 0x40000000
 struct usock {
     int      used;
     int      nref;                  /* open fds referencing this endpoint */
@@ -676,8 +685,51 @@ struct usock {
     int      shut_rd, shut_wr;      /* shutdown() halves */
     uint32_t head, count;           /* receive ring: bytes the peer wrote to us */
     uint8_t  buf[USOCK_BUF];
+    struct lfd rights[USOCK_MAXFDS];/* in-flight SCM_RIGHTS fds */
+    int      rights_n;
 };
 static struct usock *usocks;            /* [USOCK_MAX], kmalloc'd at init */
+
+#define AF_INET         2
+#define SOCK_DGRAM      2
+#define ISOCK_MAX       64
+#define ISOCK_BACKLOG   32
+#define ISOCK_BUF       16384
+#define ISOCK_UDPMQ     16              /* queued loopback UDP datagrams */
+
+struct udp_pkt {
+    uint32_t saddr;                     /* host byte order */
+    uint16_t sport;                     /* host byte order */
+    uint32_t len;
+    uint8_t *data;                      /* kmalloc'd payload */
+};
+
+struct isock {
+    int      used;
+    int      nref;
+    int      type;                      /* SOCK_STREAM or SOCK_DGRAM */
+    int      bound;
+    int      listening;
+    int      connected;                 /* UDP default peer or TCP connected */
+    uint32_t laddr;                     /* local IPv4, host byte order */
+    uint16_t lport;                     /* local port, host byte order */
+    uint32_t raddr;                     /* remote IPv4, host byte order */
+    uint16_t rport;                     /* remote port, host byte order */
+    int      backlog;
+    int      acceptq[ISOCK_BACKLOG];
+    int      acceptq_n;
+    int      acceptq_head;
+    int      peer;                      /* loopback TCP peer isock index, or -1 */
+    int      peer_closed;
+    int      shut_rd, shut_wr;
+    int      nethandle;                 /* host net_* handle for external, or -1 */
+    uint32_t head, count;               /* loopback TCP receive ring */
+    uint8_t  buf[ISOCK_BUF];
+    struct udp_pkt mq[ISOCK_UDPMQ];     /* loopback UDP receive queue */
+    int      mq_head, mq_n;
+};
+static struct isock *isocks;            /* [ISOCK_MAX], kmalloc'd at init */
+static uint16_t inet_ephem_port = 49152;
 
 /* A shared open-file description: the offset state that several descriptors can
  * share. One is made per open(); dup and fork copy the pointer, not the offset,
@@ -2103,6 +2155,10 @@ proc_fd_target(struct lshared *sh, int fd, char *out, size_t cap)
     case FD_SOCK:
         snprintf(out, cap, "socket:[%llu]",
                  (unsigned long long)(SOCK_INO_BASE + (uint64_t)f->sidx));
+        return;
+    case FD_INET:
+        snprintf(out, cap, "socket:[%llu]",
+                 (unsigned long long)(SOCK_INO_BASE + USOCK_MAX + (uint64_t)f->sidx));
         return;
     case FD_EVENTFD:
         strlcpy(out, "anon_inode:[eventfd]", cap);
@@ -5425,6 +5481,11 @@ sock_close(struct lfd *f)
         peer->peer = -1;
         lx_wake_chan(peer);
     }
+    for (int k = 0; k < s->rights_n; k++) {
+        if (s->rights[k].ops && s->rights[k].ops->close)
+            s->rights[k].ops->close(&s->rights[k]);
+    }
+    s->rights_n = 0;
     lx_wake_chan(s);
     s->used = 0;
 }
@@ -5488,6 +5549,383 @@ proc_fd_close(struct lfd *f)
 static const struct fd_ops sock_ops = {
     "sock", sock_read, sock_write, sock_poll, sock_ref, sock_close,
 };
+
+/* AF_INET (TCP/UDP) socket helpers and fd_ops. Loopback (127.x.x.x / 0.0.0.0)
+ * is handled entirely in-guest; non-loopback destinations fall through to the
+ * host net_* RPC channel. */
+static int
+isock_alloc(void)
+{
+    for (int i = 0; i < ISOCK_MAX; i++)
+        if (!isocks[i].used)
+            return i;
+    return -1;
+}
+
+static int
+isock_is_loopback(uint32_t addr)
+{
+    return addr == 0 || (addr >> 24) == 127;
+}
+
+static uint16_t
+inet_alloc_ephem(int type)
+{
+    for (int tries = 0; tries < 16384; tries++) {
+        uint16_t p = inet_ephem_port++;
+        if (inet_ephem_port < 49152)
+            inet_ephem_port = 49152;
+        int clash = 0;
+        for (int i = 0; i < ISOCK_MAX; i++)
+            if (isocks[i].used && isocks[i].type == type && isocks[i].lport == p) {
+                clash = 1;
+                break;
+            }
+        if (!clash)
+            return p;
+    }
+    return 49152;
+}
+
+static long
+read_sin(uint64_t uaddr, uint64_t addrlen, uint32_t *addr_out, uint16_t *port_out)
+{
+    if (addrlen < 16)
+        return -LERR_INVAL;
+    uint8_t b[16];
+    if (copy_from_user(b, uaddr, 16) < 0)
+        return -LERR_FAULT;
+    uint16_t fam = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+    if (fam != AF_INET)
+        return -LERR_AFNOSUPPORT;
+    *port_out = ((uint16_t)b[2] << 8) | (uint16_t)b[3];
+    *addr_out = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) |
+                ((uint32_t)b[6] << 8)  | (uint32_t)b[7];
+    return 0;
+}
+
+static long
+write_sin(uint64_t uaddr, uint64_t ulenptr, uint32_t addr, uint16_t port)
+{
+    if (!uaddr || !ulenptr)
+        return 0;
+    uint8_t b[16];
+    memset(b, 0, sizeof b);
+    b[0] = AF_INET & 0xff;
+    b[1] = (AF_INET >> 8) & 0xff;
+    b[2] = (uint8_t)(port >> 8);
+    b[3] = (uint8_t)(port & 0xff);
+    b[4] = (uint8_t)(addr >> 24);
+    b[5] = (uint8_t)(addr >> 16);
+    b[6] = (uint8_t)(addr >> 8);
+    b[7] = (uint8_t)(addr & 0xff);
+    uint32_t want;
+    if (copy_from_user(&want, ulenptr, sizeof want) < 0)
+        return -LERR_FAULT;
+    uint32_t n = want < 16 ? want : 16;
+    if (n && copy_to_user(uaddr, b, n) < 0)
+        return -LERR_FAULT;
+    uint32_t full = 16;
+    if (copy_to_user(ulenptr, &full, sizeof full) < 0)
+        return -LERR_FAULT;
+    return 0;
+}
+
+static void
+inet_fmt_ipv4(char *out, size_t cap, const char *prefix, uint32_t addr, uint16_t port)
+{
+    if (prefix)
+        snprintf(out, cap, "%s!%u.%u.%u.%u!%u", prefix,
+                 (addr >> 24) & 0xff, (addr >> 16) & 0xff,
+                 (addr >> 8) & 0xff, addr & 0xff, (unsigned)port);
+    else
+        snprintf(out, cap, "%u.%u.%u.%u!%u",
+                 (addr >> 24) & 0xff, (addr >> 16) & 0xff,
+                 (addr >> 8) & 0xff, addr & 0xff, (unsigned)port);
+}
+
+static int
+inet_parse_src(const char *src, uint32_t *addr_out, uint16_t *port_out)
+{
+    unsigned o[4] = {0, 0, 0, 0}, p = 0;
+    const char *s = src;
+    for (int i = 0; i < 4; i++) {
+        if (*s < '0' || *s > '9')
+            return -1;
+        unsigned v = 0;
+        while (*s >= '0' && *s <= '9') { v = v * 10 + (unsigned)(*s - '0'); s++; }
+        if (v > 255)
+            return -1;
+        o[i] = v;
+        if (i < 3) {
+            if (*s != '.')
+                return -1;
+            s++;
+        }
+    }
+    if (*s != '!')
+        return -1;
+    s++;
+    while (*s >= '0' && *s <= '9') { p = p * 10 + (unsigned)(*s - '0'); s++; }
+    *addr_out = (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3];
+    *port_out = (uint16_t)p;
+    return 0;
+}
+
+static long
+inet_udp_send(struct isock *s, const void *buf, unsigned long len,
+              uint32_t daddr, uint16_t dport)
+{
+    if (!s->bound) {
+        s->laddr = 0x7f000001U;
+        s->lport = inet_alloc_ephem(SOCK_DGRAM);
+        s->bound = 1;
+    }
+    if (isock_is_loopback(daddr)) {
+        uint32_t saddr = s->laddr ? s->laddr : 0x7f000001U;
+        for (int i = 0; i < ISOCK_MAX; i++) {
+            struct isock *dst = &isocks[i];
+            if (!dst->used || dst->type != SOCK_DGRAM || !dst->bound)
+                continue;
+            if (dst->lport != dport)
+                continue;
+            if (dst->laddr != 0 && daddr != 0 && dst->laddr != daddr)
+                continue;
+            if (dst->mq_n >= ISOCK_UDPMQ)
+                return (long)len;       /* UDP drops on overflow */
+            uint8_t *cp = len ? kmalloc(len) : NULL;
+            if (len && !cp)
+                return -LERR_NOMEM;
+            if (len)
+                memcpy(cp, buf, len);
+            int idx = (dst->mq_head + dst->mq_n) % ISOCK_UDPMQ;
+            dst->mq[idx].saddr = saddr;
+            dst->mq[idx].sport = s->lport;
+            dst->mq[idx].len = (uint32_t)len;
+            dst->mq[idx].data = cp;
+            dst->mq_n++;
+            lx_wake_chan(dst);
+            return (long)len;
+        }
+        return (long)len;               /* UDP to unbound loopback port: silent drop */
+    }
+    if (s->nethandle < 0) {
+        int h = net_udp();
+        if (h < 0)
+            return -LERR_CONNREFUSED;
+        s->nethandle = h;
+    }
+    char dststr[64];
+    inet_fmt_ipv4(dststr, sizeof dststr, NULL, daddr, dport);
+    long r = net_sendto(s->nethandle, dststr, buf, len);
+    return r < 0 ? -LERR_IO : r;
+}
+
+static long
+inet_udp_recv(struct lfd *f, struct isock *s, void *buf, unsigned long count,
+              int nb, uint32_t *saddr_out, uint16_t *sport_out)
+{
+    while (s->mq_n == 0) {
+        if (s->nethandle >= 0) {
+            char srcstr[64];
+            long r = net_recvfrom(s->nethandle, srcstr, sizeof srcstr, buf, count);
+            if (r < 0)
+                return -LERR_IO;
+            if (saddr_out && sport_out) {
+                uint32_t sa = 0; uint16_t sp = 0;
+                if (inet_parse_src(srcstr, &sa, &sp) == 0) {
+                    *saddr_out = sa;
+                    *sport_out = sp;
+                }
+            }
+            return r;
+        }
+        if (nb)
+            return -LERR_AGAIN;
+        lx_sleep_on(s);
+        signal_killpoint();
+        if (signal_deliverable())
+            return -LERR_RESTARTSYS;
+    }
+    struct udp_pkt *p = &s->mq[s->mq_head];
+    unsigned long n = p->len < count ? p->len : count;
+    if (n && p->data)
+        memcpy(buf, p->data, n);
+    if (saddr_out) *saddr_out = p->saddr;
+    if (sport_out) *sport_out = p->sport;
+    if (p->data)
+        kfree(p->data);
+    p->data = NULL;
+    s->mq_head = (s->mq_head + 1) % ISOCK_UDPMQ;
+    s->mq_n--;
+    return (long)n;
+}
+
+static long
+inet_read(struct lfd *f, void *buf, unsigned long count)
+{
+    struct isock *s = &isocks[f->sidx];
+    int nb = (f->oflags & O_NONBLOCK) != 0;
+    if (s->type == SOCK_DGRAM)
+        return inet_udp_recv(f, s, buf, count, nb, NULL, NULL);
+    if (s->listening)
+        return -LERR_INVAL;
+    if (s->nethandle >= 0) {
+        long r = net_read(s->nethandle, buf, count);
+        return r < 0 ? -LERR_IO : r;
+    }
+    while (s->count == 0) {
+        if (s->peer < 0 || s->peer_closed || s->shut_rd ||
+            isocks[s->peer].shut_wr)
+            return 0;
+        if (nb)
+            return -LERR_AGAIN;
+        lx_sleep_on(s);
+        signal_killpoint();
+        if (signal_deliverable())
+            return -LERR_RESTARTSYS;
+    }
+    uint8_t *out = buf;
+    unsigned long n = 0;
+    while (n < count && s->count > 0) {
+        out[n++] = s->buf[s->head];
+        s->head = (s->head + 1) % ISOCK_BUF;
+        s->count--;
+    }
+    if (n > 0)
+        lx_wake_chan(s);
+    return (long)n;
+}
+
+static long
+inet_write(struct lfd *f, const void *buf, unsigned long count)
+{
+    struct isock *s = &isocks[f->sidx];
+    if (s->type == SOCK_DGRAM) {
+        if (!s->connected)
+            return -LERR_NOTCONN;
+        return inet_udp_send(s, buf, count, s->raddr, s->rport);
+    }
+    if (s->listening)
+        return -LERR_INVAL;
+    if (s->nethandle >= 0) {
+        long r = net_write(s->nethandle, buf, count);
+        return r < 0 ? -LERR_IO : r;
+    }
+    int nb = (f->oflags & O_NONBLOCK) != 0;
+    const uint8_t *in = buf;
+    unsigned long done = 0;
+    while (done < count) {
+        if (s->peer < 0 || s->peer_closed || s->shut_wr ||
+            isocks[s->peer].shut_rd) {
+            if (done)
+                return (long)done;
+            if (lproc_cur->sh->sigact[SIGPIPE - 1].handler == SIG_DFL) {
+                lproc_cur->sh->exit_sig = SIGPIPE;
+                do_exit(0, 1);
+            }
+            return -LERR_PIPE;
+        }
+        struct isock *peer = &isocks[s->peer];
+        unsigned long before = done;
+        while (done < count && peer->count < ISOCK_BUF) {
+            uint32_t tail = (peer->head + peer->count) % ISOCK_BUF;
+            peer->buf[tail] = in[done++];
+            peer->count++;
+        }
+        if (done > before)
+            lx_wake_chan(peer);
+        if (done < count) {
+            if (nb)
+                return done ? (long)done : -LERR_AGAIN;
+            lx_sleep_on(peer);
+            signal_killpoint();
+            if (signal_deliverable())
+                return done ? (long)done : -LERR_RESTARTSYS;
+        }
+    }
+    return (long)done;
+}
+
+static short
+inet_poll(struct lfd *f, short ev)
+{
+    struct isock *s = &isocks[f->sidx];
+    short r = 0;
+    if (s->type == SOCK_DGRAM) {
+        if (s->mq_n > 0)
+            r |= (short)(ev & POLLIN);
+        r |= (short)(ev & POLLOUT);
+        return r;
+    }
+    if (s->listening) {
+        if (s->acceptq_n > 0)
+            r |= (short)(ev & POLLIN);
+        return r;
+    }
+    if (s->nethandle >= 0) {
+        r |= (short)(ev & (POLLIN | POLLOUT));
+        return r;
+    }
+    if (s->count > 0)
+        r |= (short)(ev & POLLIN);
+    if (s->peer < 0 || s->peer_closed) {
+        r |= POLLHUP;
+        r |= (short)(ev & POLLIN);
+    } else {
+        if (isocks[s->peer].shut_wr || s->shut_rd)
+            r |= (short)(ev & POLLIN);
+        if (isocks[s->peer].count < ISOCK_BUF)
+            r |= (short)(ev & POLLOUT);
+    }
+    return r;
+}
+
+static void inet_ref(struct lfd *f) { isocks[f->sidx].nref++; }
+
+static void
+inet_close(struct lfd *f)
+{
+    struct isock *s = &isocks[f->sidx];
+    if (s->nref > 0)
+        s->nref--;
+    if (s->nref > 0)
+        return;
+    if (s->nethandle >= 0) {
+        net_close(s->nethandle);
+        s->nethandle = -1;
+    }
+    if (s->listening) {
+        for (int k = 0; k < s->acceptq_n; k++) {
+            int qi = s->acceptq[(s->acceptq_head + k) % ISOCK_BACKLOG];
+            struct isock *q = &isocks[qi];
+            if (q->peer >= 0) {
+                isocks[q->peer].peer_closed = 1;
+                isocks[q->peer].peer = -1;
+            }
+            q->used = 0;
+        }
+    }
+    if (s->peer >= 0) {
+        struct isock *peer = &isocks[s->peer];
+        peer->peer_closed = 1;
+        peer->peer = -1;
+        lx_wake_chan(peer);
+    }
+    for (int k = 0; k < s->mq_n; k++) {
+        int idx = (s->mq_head + k) % ISOCK_UDPMQ;
+        if (s->mq[idx].data)
+            kfree(s->mq[idx].data);
+        s->mq[idx].data = NULL;
+    }
+    s->mq_n = 0;
+    lx_wake_chan(s);
+    s->used = 0;
+}
+
+static const struct fd_ops inet_ops = {
+    "inet", inet_read, inet_write, inet_poll, inet_ref, inet_close,
+};
 static const struct fd_ops proc_ops = {
     "proc", proc_fd_read, wr_ebadf, dflt_poll, proc_fd_ref, proc_fd_close,
 };
@@ -5507,6 +5945,7 @@ fd_set_kind(struct lfd *f, enum fd_kind k)
     case FD_EVENTFD: f->ops = &eventfd_ops; break;
     case FD_TIMERFD: f->ops = &timerfd_ops; break;
     case FD_SOCK:    f->ops = &sock_ops;    break;
+    case FD_INET:    f->ops = &inet_ops;    break;
     case FD_PROC:    f->ops = &proc_ops;    break;
     default:         f->ops = NULL;         break;
     }
@@ -5590,11 +6029,37 @@ sock_install(int fd, int si, int type)
 static long
 do_socket(int domain, int type, int protocol)
 {
-    if (domain != AF_UNIX)
-        return -LERR_NOSYS;             /* only AF_UNIX; caller falls back */
-    if ((type & SOCK_TYPE_MASK) != SOCK_STREAM)
-        return -LERR_NOSYS;
+    int stype = type & SOCK_TYPE_MASK;
     (void)protocol;
+    if (domain == AF_INET) {
+        if (stype != SOCK_STREAM && stype != SOCK_DGRAM)
+            return -LERR_SOCKTNOSUPPORT;
+        int si = isock_alloc();
+        if (si < 0)
+            return -LERR_NOMEM;
+        int fd = fd_alloc();
+        if (fd < 0)
+            return -LERR_NOMEM;
+        struct isock *s = &isocks[si];
+        memset(s, 0, sizeof *s);
+        s->used = 1;
+        s->nref = 1;
+        s->type = stype;
+        s->peer = -1;
+        s->nethandle = -1;
+        struct lfd *f = &fds[fd];
+        memset(f, 0, sizeof *f);
+        f->used = 1;
+        fd_set_kind(f, FD_INET);
+        f->sidx = si;
+        f->oflags = O_RDWR | ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
+        f->cloexec = (type & SOCK_CLOEXEC) ? 1 : 0;
+        return fd;
+    }
+    if (domain != AF_UNIX)
+        return -LERR_NOSYS;             /* only AF_UNIX/AF_INET; caller falls back */
+    if (stype != SOCK_STREAM)
+        return -LERR_NOSYS;
     int si = usock_alloc();
     if (si < 0)
         return -LERR_NOMEM;
@@ -5658,6 +6123,29 @@ do_bind(long fd, uint64_t uaddr, uint64_t addrlen)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
+    if (f->kind == FD_INET) {
+        struct isock *s = &isocks[f->sidx];
+        if (s->bound)
+            return -LERR_INVAL;
+        uint32_t addr;
+        uint16_t port;
+        long e = read_sin(uaddr, addrlen, &addr, &port);
+        if (e < 0)
+            return e;
+        if (port == 0)
+            port = inet_alloc_ephem(s->type);
+        else {
+            for (int i = 0; i < ISOCK_MAX; i++)
+                if (isocks[i].used && isocks[i].bound &&
+                    isocks[i].type == s->type && isocks[i].lport == port &&
+                    (isocks[i].listening || s->type == SOCK_DGRAM))
+                    return -LERR_ADDRINUSE;
+        }
+        s->laddr = addr;
+        s->lport = port;
+        s->bound = 1;
+        return 0;
+    }
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     struct usock *s = &usocks[f->sidx];
@@ -5708,6 +6196,20 @@ do_listen(long fd, int backlog)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
+    if (f->kind == FD_INET) {
+        struct isock *s = &isocks[f->sidx];
+        if (s->type != SOCK_STREAM)
+            return -LERR_NOTSUP;
+        if (!s->bound) {
+            s->laddr = 0;
+            s->lport = inet_alloc_ephem(SOCK_STREAM);
+            s->bound = 1;
+        }
+        s->listening = 1;
+        s->backlog = backlog < 1 ? 1
+                   : (backlog > ISOCK_BACKLOG ? ISOCK_BACKLOG : backlog);
+        return 0;
+    }
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     struct usock *s = &usocks[f->sidx];
@@ -5725,6 +6227,83 @@ do_connect(long fd, uint64_t uaddr, uint64_t addrlen)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
+    if (f->kind == FD_INET) {
+        struct isock *s = &isocks[f->sidx];
+        if (s->listening)
+            return -LERR_INVAL;
+        uint32_t addr;
+        uint16_t port;
+        long e = read_sin(uaddr, addrlen, &addr, &port);
+        if (e < 0)
+            return e;
+        if (s->type == SOCK_DGRAM) {
+            s->raddr = addr;
+            s->rport = port;
+            s->connected = 1;
+            if (!s->bound) {
+                s->laddr = 0x7f000001U;
+                s->lport = inet_alloc_ephem(SOCK_DGRAM);
+                s->bound = 1;
+            }
+            return 0;
+        }
+        if (s->peer >= 0 || s->nethandle >= 0)
+            return -LERR_ISCONN;
+        if (isock_is_loopback(addr)) {
+            int li = -1;
+            for (int i = 0; i < ISOCK_MAX; i++)
+                if (isocks[i].used && isocks[i].type == SOCK_STREAM &&
+                    isocks[i].listening && isocks[i].lport == port &&
+                    (isocks[i].laddr == 0 || addr == 0 || isocks[i].laddr == addr)) {
+                    li = i;
+                    break;
+                }
+            if (li < 0)
+                return -LERR_CONNREFUSED;
+            struct isock *L = &isocks[li];
+            if (L->acceptq_n >= L->backlog)
+                return -LERR_CONNREFUSED;
+            int sv = isock_alloc();
+            if (sv < 0)
+                return -LERR_CONNREFUSED;
+            if (!s->bound) {
+                s->laddr = 0x7f000001U;
+                s->lport = inet_alloc_ephem(SOCK_STREAM);
+                s->bound = 1;
+            }
+            struct isock *S = &isocks[sv];
+            memset(S, 0, sizeof *S);
+            S->used = 1;
+            S->nref = 0;
+            S->type = SOCK_STREAM;
+            S->bound = 1;
+            S->connected = 1;
+            S->laddr = L->laddr ? L->laddr : 0x7f000001U;
+            S->lport = L->lport;
+            S->raddr = s->laddr;
+            S->rport = s->lport;
+            S->peer = f->sidx;
+            S->nethandle = -1;
+            s->raddr = S->laddr;
+            s->rport = S->lport;
+            s->connected = 1;
+            s->peer = sv;
+            L->acceptq[(L->acceptq_head + L->acceptq_n) % ISOCK_BACKLOG] = sv;
+            L->acceptq_n++;
+            lx_wake_chan(L);
+            return 0;
+        }
+        char target[64];
+        inet_fmt_ipv4(target, sizeof target, "tcp", addr, port);
+        int h = net_dial(target);
+        if (h < 0)
+            return -LERR_CONNREFUSED;
+        s->nethandle = h;
+        s->raddr = addr;
+        s->rport = port;
+        s->connected = 1;
+        return 0;
+    }
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     struct usock *s = &usocks[f->sidx];
@@ -5779,6 +6358,44 @@ do_accept(long fd, uint64_t uaddr, uint64_t uaddrlen, int flags)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
+    if (f->kind == FD_INET) {
+        struct isock *s = &isocks[f->sidx];
+        if (!s->listening)
+            return -LERR_INVAL;
+        int nb = (f->oflags & O_NONBLOCK) || (flags & SOCK_NONBLOCK);
+        while (s->acceptq_n == 0) {
+            if (nb)
+                return -LERR_AGAIN;
+            lx_sleep_on(s);
+            signal_killpoint();
+            if (signal_deliverable())
+                return -LERR_RESTARTSYS;
+        }
+        int sv = s->acceptq[s->acceptq_head];
+        s->acceptq_head = (s->acceptq_head + 1) % ISOCK_BACKLOG;
+        s->acceptq_n--;
+        int nfd = fd_alloc();
+        if (nfd < 0) {
+            struct isock *S = &isocks[sv];
+            if (S->peer >= 0) {
+                isocks[S->peer].peer_closed = 1;
+                isocks[S->peer].peer = -1;
+            }
+            S->used = 0;
+            return -LERR_NOMEM;
+        }
+        isocks[sv].nref = 1;
+        struct lfd *nf = &fds[nfd];
+        memset(nf, 0, sizeof *nf);
+        nf->used = 1;
+        fd_set_kind(nf, FD_INET);
+        nf->sidx = sv;
+        nf->oflags = O_RDWR;
+        if (flags & SOCK_NONBLOCK) nf->oflags |= O_NONBLOCK;
+        if (flags & SOCK_CLOEXEC)  nf->cloexec = 1;
+        write_sin(uaddr, uaddrlen, isocks[sv].raddr, isocks[sv].rport);
+        return nfd;
+    }
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     struct usock *s = &usocks[f->sidx];
@@ -5825,6 +6442,10 @@ do_getsockname(long fd, uint64_t uaddr, uint64_t ulen)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
+    if (f->kind == FD_INET) {
+        struct isock *s = &isocks[f->sidx];
+        return write_sin(uaddr, ulen, s->laddr, s->lport);
+    }
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     return write_sun(uaddr, ulen, usocks[f->sidx].path);
@@ -5836,6 +6457,12 @@ do_getpeername(long fd, uint64_t uaddr, uint64_t ulen)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
+    if (f->kind == FD_INET) {
+        struct isock *s = &isocks[f->sidx];
+        if (!s->connected)
+            return -LERR_NOTCONN;
+        return write_sin(uaddr, ulen, s->raddr, s->rport);
+    }
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     struct usock *s = &usocks[f->sidx];
@@ -5850,6 +6477,19 @@ do_shutdown(long fd, int how)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
+    if (f->kind == FD_INET) {
+        struct isock *s = &isocks[f->sidx];
+        if (how == SHUT_RD || how == SHUT_RDWR) {
+            s->shut_rd = 1;
+            lx_wake_chan(s);
+        }
+        if (how == SHUT_WR || how == SHUT_RDWR) {
+            s->shut_wr = 1;
+            if (s->peer >= 0)
+                lx_wake_chan(&isocks[s->peer]);
+        }
+        return 0;
+    }
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     struct usock *s = &usocks[f->sidx];
@@ -5872,7 +6512,7 @@ do_setsockopt(long fd, uint64_t optval, uint64_t optlen)
     (void)optval; (void)optlen;
     if (!f)
         return -LERR_BADF;
-    if (f->kind != FD_SOCK)
+    if (f->kind != FD_SOCK && f->kind != FD_INET)
         return -LERR_NOTSOCK;
     return 0;                           /* accept and ignore every option */
 }
@@ -5883,7 +6523,7 @@ do_getsockopt(long fd, uint64_t optval, uint64_t optlenptr)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
-    if (f->kind != FD_SOCK)
+    if (f->kind != FD_SOCK && f->kind != FD_INET)
         return -LERR_NOTSOCK;
     int val = 0;                        /* SO_ERROR and all others report 0 */
     uint32_t olen = 0;
@@ -5896,6 +6536,340 @@ do_getsockopt(long fd, uint64_t optval, uint64_t optlenptr)
     if (optlenptr && copy_to_user(optlenptr, &full, sizeof full) < 0)
         return -LERR_FAULT;
     return 0;
+}
+
+struct linux_msghdr {
+    uint64_t msg_name;
+    uint32_t msg_namelen;
+    uint32_t _pad0;
+    uint64_t msg_iov;
+    uint64_t msg_iovlen;
+    uint64_t msg_control;
+    uint64_t msg_controllen;
+    uint32_t msg_flags;
+    uint32_t _pad1;
+};
+
+struct linux_cmsghdr {
+    uint64_t cmsg_len;
+    int32_t  cmsg_level;
+    int32_t  cmsg_type;
+};
+
+#define CMSG_ALIGN8(n) (((uint64_t)(n) + 7ULL) & ~7ULL)
+
+static long
+do_sendmsg(long fd, uint64_t umsg, int flags)
+{
+    struct lfd *f = fd_get(fd);
+    if (!f)
+        return -LERR_BADF;
+    if (f->kind != FD_SOCK && f->kind != FD_INET)
+        return -LERR_NOTSOCK;
+
+    struct linux_msghdr mh;
+    if (copy_from_user(&mh, umsg, sizeof mh) < 0)
+        return -LERR_FAULT;
+    if (mh.msg_iovlen > 1024)
+        return -LERR_INVAL;
+
+    if (f->kind == FD_INET) {
+        struct isock *is = &isocks[f->sidx];
+        if (is->type == SOCK_DGRAM) {
+            uint32_t daddr = is->raddr;
+            uint16_t dport = is->rport;
+            if (mh.msg_name) {
+                long e = read_sin(mh.msg_name, mh.msg_namelen, &daddr, &dport);
+                if (e < 0)
+                    return e;
+            } else if (!is->connected) {
+                return -LERR_NOTCONN;
+            }
+            unsigned long tot = 0;
+            for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+                uint64_t iov[2];
+                if (copy_from_user(iov, mh.msg_iov + i * 16, sizeof iov) < 0)
+                    return -LERR_FAULT;
+                if (iov[1] > 65507 - tot)
+                    return -LERR_INVAL;
+                tot += (unsigned long)iov[1];
+            }
+            uint8_t *kbuf = tot ? kmalloc(tot) : NULL;
+            if (tot && !kbuf)
+                return -LERR_NOMEM;
+            unsigned long off = 0;
+            for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+                uint64_t iov[2];
+                if (copy_from_user(iov, mh.msg_iov + i * 16, sizeof iov) < 0 ||
+                    (iov[1] && copy_from_user(kbuf + off, iov[0], (size_t)iov[1]) < 0)) {
+                    if (kbuf) kfree(kbuf);
+                    return -LERR_FAULT;
+                }
+                off += (unsigned long)iov[1];
+            }
+            long r = inet_udp_send(is, kbuf, tot, daddr, dport);
+            if (kbuf) kfree(kbuf);
+            return r;
+        }
+        int saved = f->oflags;
+        if (flags & MSG_DONTWAIT)
+            f->oflags |= O_NONBLOCK;
+        long total = 0;
+        for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+            uint64_t iov[2];
+            if (copy_from_user(iov, mh.msg_iov + i * 16, sizeof iov) < 0) {
+                f->oflags = saved;
+                return total > 0 ? total : -LERR_FAULT;
+            }
+            if (iov[1] == 0)
+                continue;
+            long r = fd_write_user(f, iov[0], (unsigned long)iov[1], NULL);
+            if (r < 0) {
+                f->oflags = saved;
+                return total > 0 ? total : r;
+            }
+            total += r;
+            if ((unsigned long)r < (unsigned long)iov[1])
+                break;
+        }
+        f->oflags = saved;
+        return total;
+    }
+
+    struct usock *s = &usocks[f->sidx];
+    if (s->listening)
+        return -LERR_INVAL;
+    if (s->peer < 0 || s->peer_closed || s->shut_wr ||
+        usocks[s->peer].shut_rd)
+        return -LERR_PIPE;
+
+    /* Parse optional SCM_RIGHTS control messages before sending data. */
+    int pass_fds[USOCK_MAXFDS];
+    int npass = 0;
+    if (mh.msg_control && mh.msg_controllen >= sizeof(struct linux_cmsghdr)) {
+        uint64_t off = 0;
+        while (off + sizeof(struct linux_cmsghdr) <= mh.msg_controllen) {
+            struct linux_cmsghdr ch;
+            if (copy_from_user(&ch, mh.msg_control + off, sizeof ch) < 0)
+                return -LERR_FAULT;
+            if (ch.cmsg_len < sizeof ch || off + ch.cmsg_len > mh.msg_controllen)
+                return -LERR_INVAL;
+            if (ch.cmsg_level == SOL_SOCKET && ch.cmsg_type == SCM_RIGHTS) {
+                uint64_t dlen = ch.cmsg_len - sizeof ch;
+                uint64_t nf = dlen / sizeof(int32_t);
+                if ((uint64_t)npass + nf > USOCK_MAXFDS)
+                    return -LERR_INVAL;
+                for (uint64_t k = 0; k < nf; k++) {
+                    int32_t ufd;
+                    if (copy_from_user(&ufd,
+                                       mh.msg_control + off + sizeof ch + k * 4,
+                                       sizeof ufd) < 0)
+                        return -LERR_FAULT;
+                    if (!fd_get(ufd))
+                        return -LERR_BADF;
+                    pass_fds[npass++] = ufd;
+                }
+            }
+            off += CMSG_ALIGN8(ch.cmsg_len);
+        }
+    }
+
+    struct usock *peer = &usocks[s->peer];
+    if (npass > 0 && peer->rights_n + npass > USOCK_MAXFDS)
+        return -LERR_AGAIN;
+
+    int saved_oflags = f->oflags;
+    if (flags & MSG_DONTWAIT)
+        f->oflags |= O_NONBLOCK;
+
+    long total = 0;
+    for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+        uint64_t iov[2];
+        if (copy_from_user(iov, mh.msg_iov + i * 16, sizeof iov) < 0) {
+            f->oflags = saved_oflags;
+            return total > 0 ? total : -LERR_FAULT;
+        }
+        if (iov[1] == 0)
+            continue;
+        long r = fd_write_user(f, iov[0], (unsigned long)iov[1], NULL);
+        if (r < 0) {
+            f->oflags = saved_oflags;
+            return total > 0 ? total : r;
+        }
+        total += r;
+        if ((unsigned long)r < (unsigned long)iov[1])
+            break;
+    }
+    f->oflags = saved_oflags;
+
+    /* Attach passed fds to the peer's in-flight queue and bump their refs. */
+    for (int i = 0; i < npass; i++) {
+        struct lfd *sf = fd_get(pass_fds[i]);
+        if (!sf)
+            continue;
+        struct lfd copy = *sf;
+        copy.cloexec = 0;
+        if (copy.ops && copy.ops->ref)
+            copy.ops->ref(&copy);
+        peer->rights[peer->rights_n++] = copy;
+    }
+    if (npass > 0)
+        lx_wake_chan(peer);
+    return total;
+}
+
+static long
+do_recvmsg(long fd, uint64_t umsg, int flags)
+{
+    struct lfd *f = fd_get(fd);
+    if (!f)
+        return -LERR_BADF;
+    if (f->kind != FD_SOCK && f->kind != FD_INET)
+        return -LERR_NOTSOCK;
+
+    struct linux_msghdr mh;
+    if (copy_from_user(&mh, umsg, sizeof mh) < 0)
+        return -LERR_FAULT;
+    if (mh.msg_iovlen > 1024)
+        return -LERR_INVAL;
+
+    if (f->kind == FD_INET && isocks[f->sidx].type == SOCK_DGRAM) {
+        struct isock *is = &isocks[f->sidx];
+        int nb = (f->oflags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
+        unsigned long cap = 0;
+        for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+            uint64_t iov[2];
+            if (copy_from_user(iov, mh.msg_iov + i * 16, sizeof iov) < 0)
+                return -LERR_FAULT;
+            if (iov[1] > 65536 - cap)
+                cap = 65536;
+            else
+                cap += (unsigned long)iov[1];
+        }
+        uint8_t *kbuf = cap ? kmalloc(cap) : NULL;
+        if (cap && !kbuf)
+            return -LERR_NOMEM;
+        uint32_t sa = 0;
+        uint16_t sp = 0;
+        long r = inet_udp_recv(f, is, kbuf, cap, nb, &sa, &sp);
+        if (r < 0) {
+            if (kbuf) kfree(kbuf);
+            return r;
+        }
+        unsigned long rem = (unsigned long)r, off = 0;
+        for (uint64_t i = 0; i < mh.msg_iovlen && rem > 0; i++) {
+            uint64_t iov[2];
+            if (copy_from_user(iov, mh.msg_iov + i * 16, sizeof iov) < 0) {
+                if (kbuf) kfree(kbuf);
+                return -LERR_FAULT;
+            }
+            unsigned long n = rem < (unsigned long)iov[1] ? rem : (unsigned long)iov[1];
+            if (n && copy_to_user(iov[0], kbuf + off, n) < 0) {
+                if (kbuf) kfree(kbuf);
+                return -LERR_FAULT;
+            }
+            off += n;
+            rem -= n;
+        }
+        if (kbuf) kfree(kbuf);
+        if (mh.msg_name && mh.msg_namelen >= 16) {
+            uint8_t b[16];
+            memset(b, 0, sizeof b);
+            b[0] = AF_INET & 0xff;
+            b[1] = (AF_INET >> 8) & 0xff;
+            b[2] = (uint8_t)(sp >> 8);
+            b[3] = (uint8_t)(sp & 0xff);
+            b[4] = (uint8_t)(sa >> 24);
+            b[5] = (uint8_t)(sa >> 16);
+            b[6] = (uint8_t)(sa >> 8);
+            b[7] = (uint8_t)(sa & 0xff);
+            if (copy_to_user(mh.msg_name, b, 16) < 0)
+                return -LERR_FAULT;
+            mh.msg_namelen = 16;
+        }
+        mh.msg_controllen = 0;
+        mh.msg_flags = 0;
+        if (copy_to_user(umsg, &mh, sizeof mh) < 0)
+            return -LERR_FAULT;
+        return r;
+    }
+
+    int saved_oflags = f->oflags;
+    if (flags & MSG_DONTWAIT)
+        f->oflags |= O_NONBLOCK;
+
+    long total = 0;
+    for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+        uint64_t iov[2];
+        if (copy_from_user(iov, mh.msg_iov + i * 16, sizeof iov) < 0) {
+            f->oflags = saved_oflags;
+            return total > 0 ? total : -LERR_FAULT;
+        }
+        if (iov[1] == 0)
+            continue;
+        long r = fd_read_user(f, iov[0], (unsigned long)iov[1], NULL);
+        if (r < 0) {
+            f->oflags = saved_oflags;
+            return total > 0 ? total : r;
+        }
+        total += r;
+        if (total > 0)
+            break;                      /* stream socket: return available data */
+        if (r == 0)
+            break;
+    }
+    f->oflags = saved_oflags;
+
+    /* Deliver any in-flight SCM_RIGHTS fds into msg_control (AF_UNIX only). */
+    uint64_t out_clen = 0;
+    uint32_t out_flags = 0;
+    if (f->kind == FD_SOCK && usocks[f->sidx].rights_n > 0) {
+        struct usock *s = &usocks[f->sidx];
+        int delivered = 0;
+        if (mh.msg_control &&
+            mh.msg_controllen >= sizeof(struct linux_cmsghdr) + sizeof(int32_t)) {
+            int max_fit = (int)((mh.msg_controllen - sizeof(struct linux_cmsghdr))
+                                / sizeof(int32_t));
+            int want = s->rights_n < max_fit ? s->rights_n : max_fit;
+            int32_t newfds[USOCK_MAXFDS];
+            for (int i = 0; i < want; i++) {
+                int nfd = fd_alloc();
+                if (nfd < 0)
+                    break;
+                fds[nfd] = s->rights[i];
+                fds[nfd].used = 1;
+                fds[nfd].cloexec = (flags & MSG_CMSG_CLOEXEC) ? 1 : 0;
+                newfds[delivered++] = nfd;
+            }
+            if (delivered > 0) {
+                struct linux_cmsghdr ch;
+                ch.cmsg_len = sizeof ch + (uint64_t)delivered * sizeof(int32_t);
+                ch.cmsg_level = SOL_SOCKET;
+                ch.cmsg_type = SCM_RIGHTS;
+                if (copy_to_user(mh.msg_control, &ch, sizeof ch) < 0 ||
+                    copy_to_user(mh.msg_control + sizeof ch, newfds,
+                                 (size_t)delivered * sizeof(int32_t)) < 0)
+                    return -LERR_FAULT;
+                out_clen = CMSG_ALIGN8(ch.cmsg_len);
+                if (out_clen > mh.msg_controllen)
+                    out_clen = ch.cmsg_len;
+            }
+        }
+        if (delivered < s->rights_n) {
+            out_flags |= MSG_CTRUNC;
+            for (int i = delivered; i < s->rights_n; i++) {
+                if (s->rights[i].ops && s->rights[i].ops->close)
+                    s->rights[i].ops->close(&s->rights[i]);
+            }
+        }
+        s->rights_n = 0;
+    }
+
+    mh.msg_controllen = out_clen;
+    mh.msg_flags = out_flags;
+    if (copy_to_user(umsg, &mh, sizeof mh) < 0)
+        return -LERR_FAULT;
+    return total;
 }
 
 static long
@@ -6339,7 +7313,8 @@ proc_fd_mode(const char *key)
     case FD_CON:
     case FD_DEV:  return S_IFCHR | 0666;
     case FD_PIPE: return S_IFIFO | 0600;
-    case FD_SOCK: return S_IFSOCK | 0777;
+    case FD_SOCK:
+    case FD_INET: return S_IFSOCK | 0777;
     default:      return S_IFREG | 0600;    /* eventfd, epoll */
     }
 }
@@ -7497,9 +8472,10 @@ do_statx(long dirfd, const char *path, long flags, uint64_t uout)
         } else if (f->kind == FD_PROC) {
             size = f->pbuf ? f->pbuf->len : 0;
             ino = f->ino;
-        } else if (f->kind == FD_SOCK) {
+        } else if (f->kind == FD_SOCK || f->kind == FD_INET) {
             issock = 1;
-            ino = SOCK_INO_BASE + (uint64_t)f->sidx;
+            ino = SOCK_INO_BASE + (uint64_t)f->sidx +
+                  (f->kind == FD_INET ? USOCK_MAX : 0);
         } else {
             isdir = f->kind == FD_DIR;
             size = f->size;
@@ -7555,9 +8531,11 @@ fstat_fill(long fd, struct lfd *f, struct linux_stat *out)
         out->st_mode = S_IFREG | 0444;
         return;
     }
-    if (f->kind == FD_SOCK) {
-        fill_stat(out, 0, 0, SOCK_INO_BASE + (uint64_t)f->sidx, 0);
-        out->st_mode = S_IFSOCK | 0755;             /* an AF_UNIX socket fd */
+    if (f->kind == FD_SOCK || f->kind == FD_INET) {
+        fill_stat(out, 0, 0,
+                  SOCK_INO_BASE + (uint64_t)f->sidx +
+                      (f->kind == FD_INET ? USOCK_MAX : 0), 0);
+        out->st_mode = S_IFSOCK | 0755;             /* a socket fd */
         return;
     }
     fill_stat(out, f->kind == FD_DIR, f->size, f->ino, 0);
@@ -8051,8 +9029,9 @@ release_fds(struct lshared *sh)
             if (f->pbuf && f->pbuf->nref > 0 && --f->pbuf->nref == 0)
                 kfree(f->pbuf);
             f->pbuf = NULL;
-        } else if (f->kind == FD_SOCK || f->kind == FD_EVENTFD ||
-                   f->kind == FD_EPOLL) {
+        } else if (f->kind == FD_SOCK || f->kind == FD_INET ||
+                   f->kind == FD_EVENTFD || f->kind == FD_EPOLL ||
+                   f->kind == FD_TIMERFD) {
             /* These share a global backend pool across fork and hold no ofile.
              * Their close op drops the reference, and for a socket it marks the
              * peer closed so a client blocked in read/recv gets EOF when the
@@ -9485,6 +10464,41 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         struct lfd *f = fd_get(a1);
         if (!f)
             return -LERR_BADF;
+        if (f->kind == FD_INET) {
+            struct isock *s = &isocks[f->sidx];
+            if (s->type == SOCK_DGRAM) {
+                uint32_t daddr = s->raddr;
+                uint16_t dport = s->rport;
+                if (a5) {
+                    long e = read_sin((uint64_t)a5, (uint64_t)tf_arg6(&lproc_cur->tf),
+                                      &daddr, &dport);
+                    if (e < 0)
+                        return e;
+                } else if (!s->connected) {
+                    return -LERR_NOTCONN;
+                }
+                unsigned long len = (unsigned long)a3;
+                if (len > 65507)
+                    return -LERR_INVAL;
+                uint8_t *kbuf = len ? kmalloc(len) : NULL;
+                if (len && !kbuf)
+                    return -LERR_NOMEM;
+                if (len && copy_from_user(kbuf, (uint64_t)a2, len) < 0) {
+                    kfree(kbuf);
+                    return -LERR_FAULT;
+                }
+                long r = inet_udp_send(s, kbuf, len, daddr, dport);
+                if (kbuf)
+                    kfree(kbuf);
+                return r;
+            }
+            int saved = f->oflags;
+            if ((int)a4 & MSG_DONTWAIT)
+                f->oflags |= O_NONBLOCK;
+            long r = fd_write_user(f, (uint64_t)a2, (unsigned long)a3, NULL);
+            f->oflags = saved;
+            return r;
+        }
         if (f->kind != FD_SOCK)
             return -LERR_NOTSOCK;
         return fd_write_user(f, (uint64_t)a2, (unsigned long)a3, NULL);
@@ -9493,10 +10507,48 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         struct lfd *f = fd_get(a1);
         if (!f)
             return -LERR_BADF;
+        if (f->kind == FD_INET) {
+            struct isock *s = &isocks[f->sidx];
+            int nb = (f->oflags & O_NONBLOCK) || ((int)a4 & MSG_DONTWAIT);
+            if (s->type == SOCK_DGRAM) {
+                unsigned long len = (unsigned long)a3;
+                if (len > 65536)
+                    len = 65536;
+                uint8_t *kbuf = len ? kmalloc(len) : NULL;
+                if (len && !kbuf)
+                    return -LERR_NOMEM;
+                uint32_t sa = 0;
+                uint16_t sp = 0;
+                long r = inet_udp_recv(f, s, kbuf, len, nb, &sa, &sp);
+                if (r > 0 && copy_to_user((uint64_t)a2, kbuf, (size_t)r) < 0) {
+                    kfree(kbuf);
+                    return -LERR_FAULT;
+                }
+                if (kbuf)
+                    kfree(kbuf);
+                uint64_t a6 = (uint64_t)tf_arg6(&lproc_cur->tf);
+                if (r >= 0 && a5 && a6)
+                    write_sin((uint64_t)a5, a6, sa, sp);
+                return r;
+            }
+            int saved = f->oflags;
+            if (nb)
+                f->oflags |= O_NONBLOCK;
+            long r = fd_read_user(f, (uint64_t)a2, (unsigned long)a3, NULL);
+            f->oflags = saved;
+            uint64_t a6 = (uint64_t)tf_arg6(&lproc_cur->tf);
+            if (r >= 0 && a5 && a6)
+                write_sin((uint64_t)a5, a6, s->raddr, s->rport);
+            return r;
+        }
         if (f->kind != FD_SOCK)
             return -LERR_NOTSOCK;
         return fd_read_user(f, (uint64_t)a2, (unsigned long)a3, NULL);
     }
+    case SYS_sendmsg:
+        return do_sendmsg(a1, (uint64_t)a2, (int)a3);
+    case SYS_recvmsg:
+        return do_recvmsg(a1, (uint64_t)a2, (int)a3);
     case SYS_getrandom: {
         /* getrandom(buf, len, flags): the generator never blocks, so
          * GRND_NONBLOCK and GRND_RANDOM change nothing; any other flag bit
@@ -11046,8 +12098,9 @@ linux_tables_init(void)
     shareds = kmalloc(sizeof *shareds * LINUX_NPROC);
     procs   = kmalloc(sizeof *procs * LINUX_NPROC);
     usocks  = kmalloc(sizeof *usocks * USOCK_MAX);
+    isocks  = kmalloc(sizeof *isocks * ISOCK_MAX);
     pipes   = kmalloc(sizeof *pipes * LINUX_NPIPE);
-    if (!ramfs || !ofiles || !shareds || !procs || !usocks || !pipes) {
+    if (!ramfs || !ofiles || !shareds || !procs || !usocks || !isocks || !pipes) {
         con_puts("[bin] kernel heap too small for the process tables\n");
         arch_halt();
     }
@@ -11056,6 +12109,7 @@ linux_tables_init(void)
     memset(shareds, 0, sizeof *shareds * LINUX_NPROC);
     memset(procs, 0, sizeof *procs * LINUX_NPROC);
     memset(usocks, 0, sizeof *usocks * USOCK_MAX);
+    memset(isocks, 0, sizeof *isocks * ISOCK_MAX);
     memset(pipes, 0, sizeof *pipes * LINUX_NPIPE);
     linux_rwmount_init();
 }

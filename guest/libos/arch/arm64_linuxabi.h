@@ -118,6 +118,8 @@
 #define SYS_setsockopt      208
 #define SYS_getsockopt      209
 #define SYS_shutdown        210
+#define SYS_sendmsg         211
+#define SYS_recvmsg         212
 #define SYS_accept4         242
 #define SYS_setxattr        5
 #define SYS_lsetxattr       6
