@@ -1217,8 +1217,14 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
     uint64_t f = pte_frame16(*e);
     uint64_t attr = *e & ~g_addr;
     if (c->src_ranges && vr_tag_at(c->src_ranges, va) == VR_SHARED) {
-        if (phys_ref(f) != 0 || map_attr(c->dst, va, f, attr) != 0)
+        if (phys_ref(f) != 0) {
             c->failed = 1;
+            return;
+        }
+        if (map_attr(c->dst, va, f, attr) != 0) {
+            phys_free(f);               /* drop the ref we just took */
+            c->failed = 1;
+        }
         return;
     }
     /* Copy-on-write: share the physical frame read-only in both parent and
@@ -1230,8 +1236,10 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
     uint64_t ro = attr | D_AP_RO;
     if (ro != attr)
         map_attr(c->src, va, f, ro);
-    if (map_attr(c->dst, va, f, ro) != 0)
+    if (map_attr(c->dst, va, f, ro) != 0) {
+        phys_free(f);                   /* drop the ref we just took */
         c->failed = 1;
+    }
 }
 
 vmspace_t

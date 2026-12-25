@@ -650,8 +650,14 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
     uint64_t f = pte_frame(*e);
     uint64_t fl = *e & (0xFFFULL | VM_NX);
     if (c->src_ranges && vr_tag_at(c->src_ranges, va) == VR_SHARED) {
-        if (phys_ref(f) != 0 || map_flags(c->dst, va, f, fl) != 0)
+        if (phys_ref(f) != 0) {
             c->failed = 1;
+            return;
+        }
+        if (map_flags(c->dst, va, f, fl) != 0) {
+            phys_free(f);               /* drop the ref we just took */
+            c->failed = 1;
+        }
         return;
     }
     if (phys_ref(f) != 0) {
@@ -663,8 +669,10 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
         *e = f | ro;
         __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
     }
-    if (map_flags(c->dst, va, f, ro) != 0)
+    if (map_flags(c->dst, va, f, ro) != 0) {
+        phys_free(f);                   /* drop the ref we just took */
         c->failed = 1;
+    }
 }
 
 vmspace_t
