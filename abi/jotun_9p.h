@@ -87,6 +87,7 @@ enum {
 #define P9_GETATTR_BASIC 0x000007ffull
 
 /* Standard 9P2000.L Tsetattr valid bits. */
+#define P9_SETATTR_MODE  0x00000001u
 #define P9_SETATTR_SIZE  0x00000008u
 
 /* Standard 9P2000.L Treaddir entry types (Linux DT_* values). */

@@ -4,6 +4,7 @@
  * argument strings are NUL-terminated and concatenated in blob[]; boot_init
  * indexes them once so boot_argv is a simple lookup. */
 #include "boot.h"
+#include "string.h"
 
 #include <stddef.h>
 
@@ -241,4 +242,35 @@ boot_user(uint32_t *len)
     if (len)
         *len = user_len;
     return user;
+}
+
+static int
+has_token(const char *s, uint32_t len, const char *tok)
+{
+    size_t tl = strlen(tok);
+    uint32_t i = 0;
+
+    while (i < len) {
+        while (i < len && (s[i] == ' ' || s[i] == '\t'))
+            i++;
+        uint32_t start = i;
+        while (i < len && s[i] != ' ' && s[i] != '\t')
+            i++;
+        if (i - start == tl && memcmp(s + start, tok, tl) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+int
+boot_debug(void)
+{
+    if (cmdline && cmdline_len &&
+        (has_token(cmdline, cmdline_len, "debug") ||
+         has_token(cmdline, cmdline_len, "jotun.debug")))
+        return 1;
+    for (int i = 0; i < envc; i++)
+        if (envv[i] && strcmp(envv[i], "JOTUN_DEBUG=1") == 0)
+            return 1;
+    return 0;
 }

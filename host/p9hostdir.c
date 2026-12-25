@@ -341,10 +341,12 @@ hd_create(void *vctx, const struct p9_node *dir, const char *name,
 
     unsigned mode = perm & 0777u;
     if (perm & P9_DMDIR) {
-        if (mkdir(full, mode ? mode : 0755) != 0 && errno != EEXIST)
+        if (mkdir(full, mode) == 0)
+            (void)chmod(full, mode);    /* undo the host umask */
+        else if (errno != EEXIST)
             return -1;
     } else {
-        int fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, mode ? mode : 0644);
+        int fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, mode);
         if (fd < 0)
             return -1;
         close(fd);
@@ -368,6 +370,20 @@ hd_truncate(void *vctx, const struct p9_node *file, uint64_t len)
         return -1;
     invalidate(c, file->handle);
     return truncate(full, (off_t)len) == 0 ? 0 : -1;
+}
+
+static int
+hd_chmodf(void *vctx, const struct p9_node *node, int hostfd, uint32_t mode)
+{
+    struct p9hostdir *c = vctx;
+    if (!c->writable)
+        return -1;
+    if (hostfd >= 0)
+        return fchmod(hostfd, (mode_t)(mode & 0777u));
+    char real[PATH_MAX];
+    if (resolve_chroot(c->root, node->handle, real, sizeof real) != 0)
+        return -1;
+    return chmod(real, (mode_t)(mode & 0777u));
 }
 
 /* Open a real host descriptor for a file, which the server holds for the fid's
@@ -440,6 +456,7 @@ static const struct p9_backend hostdir_backend = {
     .writef = hd_writef,
     .create = hd_create,
     .truncate = hd_truncate,
+    .chmodf = hd_chmodf,
     .removef = hd_removef,
     .renamef = hd_renamef,
     .openh = hd_openh,

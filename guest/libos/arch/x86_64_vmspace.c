@@ -8,6 +8,7 @@
 /* Physical frame allocator: a free list whose link lives in each free frame,
  * reached through phys_to_virt. */
 static uint64_t free_head;              /* 0 means empty */
+static uint64_t nfree;                  /* frames on the free list */
 static int      physmap_on;             /* phys_to_virt uses the physmap once set */
 
 /* The address space the page-fault handler maps into (the running process). */
@@ -44,6 +45,7 @@ phys_init(uint64_t lo, uint64_t hi)
         f -= VM_PAGE;
         *(uint64_t *)phys_to_virt(f) = free_head;
         free_head = f;
+        nfree++;
     }
 }
 
@@ -54,6 +56,7 @@ phys_alloc(void)
     if (f == 0)
         return 0;
     free_head = *(uint64_t *)phys_to_virt(f);
+    nfree--;
     memset(phys_to_virt(f), 0, VM_PAGE);
     return f;
 }
@@ -65,6 +68,7 @@ phys_free(uint64_t frame)
         return;
     *(uint64_t *)phys_to_virt(frame) = free_head;
     free_head = frame;
+    nfree++;
 }
 
 /* Table-entry accessors over physmap. Each table is 512 uint64_t. */
@@ -427,4 +431,29 @@ vmspace_clone(vmspace_t src)
         return 0;
     }
     return c.dst;
+}
+
+/* Free frames in the pool, and frames mapped in as's user window. */
+uint64_t
+phys_free_pages(void)
+{
+    return nfree;
+}
+
+static void
+count_one(uint64_t va, uint64_t *pte, void *arg)
+{
+    (void)va;
+    (void)pte;
+    ++*(uint64_t *)arg;
+}
+
+uint64_t
+vmspace_resident(vmspace_t as)
+{
+    uint64_t n = 0;
+
+    if (as)
+        user_walk(as, count_one, &n);
+    return n;
 }

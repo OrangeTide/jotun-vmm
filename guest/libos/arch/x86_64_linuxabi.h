@@ -57,6 +57,7 @@
 #define SYS_dup2            33
 #define SYS_getpid          39
 #define SYS_socket          41
+#define SYS_socketpair      53
 #define SYS_connect         42
 #define SYS_accept          43
 #define SYS_sendto          44
@@ -121,6 +122,8 @@
 #define SYS_setresgid       119
 #define SYS_sigaltstack     131
 #define SYS_statfs          137
+#define SYS_mount           165
+#define SYS_umount2         166
 #define SYS_fstatfs         138
 #define SYS_prctl           157
 #define SYS_arch_prctl      158
@@ -130,7 +133,9 @@
 #define SYS_getdents64      217
 #define SYS_set_tid_address 218
 #define SYS_fadvise64       221
+#define SYS_sched_setaffinity 203
 #define SYS_sched_getaffinity 204
+#define SYS_getcpu          309
 #define SYS_nanosleep       35
 #define SYS_getitimer       36
 #define SYS_setitimer       38

@@ -288,6 +288,15 @@ ov_truncate(void *ctx, const struct p9_node *file, uint64_t len)
 }
 
 static int
+ov_chmodf(void *ctx, const struct p9_node *node, int hostfd, uint32_t mode)
+{
+    struct p9overlay *ov = ctx;
+    if (is_synth(node) || !ov->under->chmodf)
+        return -1;
+    return ov->under->chmodf(ov->under_ctx, node, hostfd, mode);
+}
+
+static int
 ov_removef(void *ctx, const struct p9_node *node)
 {
     struct p9overlay *ov = ctx;
@@ -323,6 +332,7 @@ static const struct p9_backend overlay_backend = {
     .writef = ov_writef,
     .create = ov_create,
     .truncate = ov_truncate,
+    .chmodf = ov_chmodf,
     .removef = ov_removef,
     .renamef = ov_renamef,
     .openh = ov_openh,

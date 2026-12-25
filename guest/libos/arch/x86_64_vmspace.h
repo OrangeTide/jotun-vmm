@@ -88,6 +88,7 @@ uint64_t phys_alloc(void);
 
 /* Return a frame to the free list. */
 void phys_free(uint64_t frame);
+uint64_t phys_free_pages(void);         /* frames left in the pool */
 
 /* The kernel virtual address for a physical address: identity before the first
  * vmspace_switch, the physmap afterwards. Lets the kernel touch any frame. */
@@ -103,6 +104,7 @@ int vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, uint64_t flags);
 
 /* The frame backing vaddr in as, or 0 if unmapped. */
 uint64_t vmspace_lookup(vmspace_t as, uint64_t vaddr);
+uint64_t vmspace_resident(vmspace_t as);    /* user frames mapped in as */
 
 /* Unmap one user-window page, free its frame, and flush the TLB entry if as is
  * the active space. Returns 1 if a mapping was present, 0 otherwise. Used by

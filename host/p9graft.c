@@ -260,6 +260,16 @@ gr_truncate(void *ctx, const struct p9_node *file, uint64_t len)
 }
 
 static int
+gr_chmodf(void *ctx, const struct p9_node *node, int hostfd, uint32_t mode)
+{
+    void *bctx;
+    const struct p9_backend *be = owner(ctx, node, &bctx);
+    if (!be->chmodf)
+        return -1;
+    return be->chmodf(bctx, node, hostfd, mode);
+}
+
+static int
 gr_removef(void *ctx, const struct p9_node *node)
 {
     void *bctx;
@@ -301,6 +311,7 @@ static const struct p9_backend graft_backend = {
     .writef = gr_writef,
     .create = gr_create,
     .truncate = gr_truncate,
+    .chmodf = gr_chmodf,
     .removef = gr_removef,
     .renamef = gr_renamef,
     .openh = gr_openh,

@@ -28,6 +28,8 @@
 #define SYS_fchmodat        53
 #define SYS_ioctl           29
 #define SYS_statfs          43
+#define SYS_mount           40
+#define SYS_umount2         39
 #define SYS_fstatfs         44
 #define SYS_sigaltstack     132
 #define SYS_setregid        143
@@ -76,7 +78,9 @@
 #define SYS_getitimer       102
 #define SYS_setitimer       103
 #define SYS_clock_nanosleep 115
+#define SYS_sched_setaffinity 122
 #define SYS_sched_getaffinity 123
+#define SYS_getcpu          168
 #define SYS_clock_gettime   113
 #define SYS_sched_yield     124
 #define SYS_kill            129
@@ -100,6 +104,7 @@
 #define SYS_gettid          178
 #define SYS_sysinfo         179
 #define SYS_socket          198
+#define SYS_socketpair      199
 #define SYS_bind            200
 #define SYS_listen          201
 #define SYS_accept          202

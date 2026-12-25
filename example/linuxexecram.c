@@ -7,6 +7,7 @@
  * "execve failed" line should never print. Run with
  * `make linux-example EXAMPLE_PROG=linuxexecram`. An ordinary Linux binary. */
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
 

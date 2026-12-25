@@ -8,6 +8,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "jotun_9p.h"
@@ -324,12 +325,19 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         if (!s->be->create)
             return reply_error(rsp, rspcap, tag, P9_EROFS);
         struct p9_node nn;
+        /* The creator may write the file whatever its mode (git and install
+         * make 0444 files this way), so hold it open owner-writable, then set
+         * the exact mode, which the host's umask may also have narrowed. */
+        mode &= 0777u;
         if (s->be->create(s->ctx, &s->fids[fi].node, name,
-                          mode & 0777u, &nn) != 0)
+                          s->be->chmodf ? mode | 0600u : mode, &nn) != 0)
             return reply_error(rsp, rspcap, tag, P9_EACCES);
         s->fids[fi].node = nn;
         s->fids[fi].open = 1;
         hold_fid_fd(s, fi, 1);
+        if (nn.mode != mode && s->be->chmodf &&
+            s->be->chmodf(s->ctx, &nn, s->fids[fi].hostfd, mode) == 0)
+            s->fids[fi].node.mode = mode;
         reply_hdr(&o, rsp, rspcap, P9_RLCREATE, tag);
         put_qid(&o, &s->fids[fi].node);
         p9o_u32(&o, 0);             /* iounit */
@@ -385,6 +393,10 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
             return reply_error(rsp, rspcap, tag, P9_EBADF);
         struct p9_node *n = &s->fids[fi].node;
         uint64_t valid = mask & P9_GETATTR_BASIC;
+        struct stat hst;            /* the mode may have changed by another fid */
+        if (s->fids[fi].open && s->fids[fi].hostfd >= 0 &&
+            fstat(s->fids[fi].hostfd, &hst) == 0)
+            n->mode = hst.st_mode & 0777u;
         reply_hdr(&o, rsp, rspcap, P9_RGETATTR, tag);
         p9o_u64(&o, valid);
         put_qid(&o, n);
@@ -411,7 +423,7 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
     case P9_TSETATTR: {
         uint32_t fid = p9i_u32(&in);
         uint32_t valid = p9i_u32(&in);
-        (void)p9i_u32(&in);         /* mode */
+        uint32_t mode = p9i_u32(&in);
         (void)p9i_u32(&in);         /* uid */
         (void)p9i_u32(&in);         /* gid */
         uint64_t size = p9i_u64(&in);
@@ -424,6 +436,15 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         int fi = find_fid(s, fid);
         if (fi < 0)
             return reply_error(rsp, rspcap, tag, P9_EBADF);
+        if (valid & P9_SETATTR_MODE) {
+            struct p9_node *n = &s->fids[fi].node;
+            int hfd = s->fids[fi].open ? s->fids[fi].hostfd : -1;
+            if (!s->be->chmodf)
+                return reply_error(rsp, rspcap, tag, P9_EROFS);
+            if (s->be->chmodf(s->ctx, n, hfd, mode & 0777u) != 0)
+                return reply_error(rsp, rspcap, tag, P9_EACCES);
+            n->mode = mode & 0777u;
+        }
         if (valid & P9_SETATTR_SIZE) {
             if (!s->be->truncate)
                 return reply_error(rsp, rspcap, tag, P9_EROFS);

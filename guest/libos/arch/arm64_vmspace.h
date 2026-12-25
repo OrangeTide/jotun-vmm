@@ -77,11 +77,13 @@ extern uint64_t pf_guard_hi;
 void phys_init(uint64_t lo, uint64_t hi);
 uint64_t phys_alloc(void);
 void phys_free(uint64_t frame);
+uint64_t phys_free_pages(void);         /* frames left in the pool */
 void *phys_to_virt(uint64_t p);
 
 vmspace_t vmspace_new(void);
 int vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, uint64_t flags);
 uint64_t vmspace_lookup(vmspace_t as, uint64_t vaddr);
+uint64_t vmspace_resident(vmspace_t as);    /* user frames mapped in as */
 int vmspace_unmap(vmspace_t as, uint64_t vaddr);
 void vmspace_switch(vmspace_t as);
 void vmspace_destroy(vmspace_t as);

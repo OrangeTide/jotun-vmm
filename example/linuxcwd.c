@@ -7,6 +7,7 @@
  * `make linux-example EXAMPLE_PROG=linuxcwd`. An ordinary Linux binary. */
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
 

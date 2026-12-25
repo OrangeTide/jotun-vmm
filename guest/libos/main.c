@@ -50,10 +50,12 @@ heap_selftest(void)
     kfree(a);
     kfree(c);
 
-    if (memfree() == before)
-        con_puts("heap ok\n");
-    else
+    if (memfree() == before) {
+        if (boot_debug())
+            con_puts("heap ok\n");
+    } else {
         con_puts("heap leak\n");
+    }
 }
 
 /* The init task: load and run the Linux init program. The boot arguments are
@@ -64,7 +66,8 @@ static void
 init_task(void)
 {
     linux_elf_run((boot_argc() > 1) ? boot_argv(1) : "/bin/sh");
-    con_puts("init: done\n");
+    if (boot_debug())
+        con_puts("init: done\n");
 }
 
 /* Report the host-supplied boot parameters: RAM size and the argument vector,
@@ -76,6 +79,8 @@ show_boot_params(void)
         con_puts("boot: no parameter block\n");
         return;
     }
+    if (!boot_debug())
+        return;
     con_printf("boot: ram %lu bytes, argc %d\n",
                (unsigned long)boot_ram_size(), boot_argc());
     for (int i = 0; i < boot_argc(); i++)
@@ -100,14 +105,15 @@ kmain(unsigned long id)
     arch_apic_init();           /* enable the local APIC for the event vector */
 
     if (id == 0) {
-        con_puts("libos up\n");
+        if (boot_debug())
+            con_puts("libos up\n");
         heap_init();
         heap_selftest();
         show_boot_params();
 
         if (p9_mount() != 0)
             con_puts("9p: mount failed\n");
-        else
+        else if (boot_debug())
             con_puts("9p: mounted\n");
         ns_init();
         net_init();
@@ -125,8 +131,10 @@ kmain(unsigned long id)
     sched_start();              /* runs until the system quiesces */
 
     if (id == 0) {
-        con_puts("final table:\n");
-        task_dump();
+        if (boot_debug()) {
+            con_puts("final table:\n");
+            task_dump();
+        }
         con_puts("libos halting\n");
         /* Stop the VMM. A plain HLT would be serviced by the in-kernel APIC and
          * never reach the host (the timer keeps waking it), so signal shutdown

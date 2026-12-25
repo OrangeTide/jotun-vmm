@@ -580,8 +580,9 @@ p9_rename(uint32_t olddirfid, uint32_t newdirfid,
     return rc;
 }
 
-int
-p9_truncate(uint32_t fid, uint64_t len)
+/* Tsetattr for the attributes in valid (P9_SETATTR_*). */
+static int
+setattr(uint32_t fid, uint32_t valid, uint32_t mode, uint64_t size)
 {
     struct p9_out o;
     struct p9_in in;
@@ -591,11 +592,11 @@ p9_truncate(uint32_t fid, uint64_t len)
     p9_lock_acquire();
     begin(&o, P9_TSETATTR);
     p9o_u32(&o, fid);
-    p9o_u32(&o, P9_SETATTR_SIZE);   /* valid */
-    p9o_u32(&o, 0);                 /* mode */
+    p9o_u32(&o, valid);
+    p9o_u32(&o, mode);
     p9o_u32(&o, 0);                 /* uid */
     p9o_u32(&o, 0);                 /* gid */
-    p9o_u64(&o, len);               /* size */
+    p9o_u64(&o, size);
     p9o_u64(&o, 0);                 /* atime_sec */
     p9o_u64(&o, 0);                 /* atime_nsec */
     p9o_u64(&o, 0);                 /* mtime_sec */
@@ -604,6 +605,18 @@ p9_truncate(uint32_t fid, uint64_t len)
         rc = 0;
     txn_end(dropped);
     return rc;
+}
+
+int
+p9_truncate(uint32_t fid, uint64_t len)
+{
+    return setattr(fid, P9_SETATTR_SIZE, 0, len);
+}
+
+int
+p9_chmod(uint32_t fid, uint32_t mode)
+{
+    return setattr(fid, P9_SETATTR_MODE, mode, 0);
 }
 
 int

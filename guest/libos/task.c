@@ -35,7 +35,12 @@
 
 #define MAX_TASKS   TASK_MAX
 #define MAX_CPUS    8
-#define TASK_STACK  8192
+/* Program loading runs on the init task's stack (linux_elf_run through the
+ * 9P walk into the loader), and measured ~8.1 KiB deep — an 8 KiB stack left
+ * only ~80 bytes of margin, so a small frame growth corrupted the heap below
+ * the stack instead of faulting cleanly. Keep several times that headroom;
+ * remeasure (stack watermark) before shrinking. */
+#define TASK_STACK  32768
 #define NO_PARENT   (-1)
 
 enum task_state {
@@ -62,6 +67,7 @@ struct task {
     int                 note_head;
     int                 note_tail;
     void                *proc;        /* opaque per-process state for the hook */
+    uint32_t            affinity;     /* bit per cpu this task may run on */
 };
 
 /* Called with t->proc before the scheduler runs a task that has one, so a
@@ -168,17 +174,33 @@ enqueue(struct task *t)
     runq_tail = t;
 }
 
-static struct task *
-dequeue(void)
+/* Whether t may run on this cpu. */
+static int
+allowed(const struct task *t, int cpu)
 {
+    return (t->affinity >> cpu) & 1;
+}
+
+/* Take the first queued task that may run on cpu, or NULL. */
+static struct task *
+dequeue(int cpu)
+{
+    struct task *prev = NULL;
     struct task *t = runq_head;
 
-    if (t) {
-        runq_head = t->qnext;
-        if (!runq_head)
-            runq_tail = NULL;
-        t->qnext = NULL;
+    while (t && !allowed(t, cpu)) {
+        prev = t;
+        t = t->qnext;
     }
+    if (!t)
+        return NULL;
+    if (prev)
+        prev->qnext = t->qnext;
+    else
+        runq_head = t->qnext;
+    if (runq_tail == t)
+        runq_tail = prev;
+    t->qnext = NULL;
     return t;
 }
 
@@ -193,6 +215,58 @@ cpu_init(unsigned long id)
     pc->sched_sp = NULL;
     pc->reap = NULL;
     arch_set_percpu(pc);
+}
+
+int
+task_is_blocked(int id)
+{
+    return id >= 0 && id < MAX_TASKS && tasks[id].state == TASK_BLOCKED;
+}
+
+int
+task_ncpu(void)
+{
+    int n = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++)
+        n += cpus[i].self != NULL;
+    return n;
+}
+
+static uint32_t
+online_mask(void)
+{
+    uint32_t m = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++)
+        if (cpus[i].self)
+            m |= 1u << i;
+    return m;
+}
+
+int
+task_cpu(void)
+{
+    return this_cpu()->id;
+}
+
+uint64_t
+task_affinity(int id)
+{
+    return tasks[id].affinity & online_mask();
+}
+
+int
+task_set_affinity(int id, uint64_t mask)
+{
+    uint32_t m = (uint32_t)mask & online_mask();
+    if (!m)
+        return -1;
+    unsigned long f = lock_irq();
+    tasks[id].affinity = m;
+    unlock_irq(f);
+    smp_wake_all();     /* if it is queued, a cpu it may now use could be idle */
+    return 0;
 }
 
 /* First code to run on a new task's stack. The scheduler sets cur before
@@ -237,6 +311,7 @@ spawn_common(const char *name, task_fn fn, void *proc)
         t->parked = 0;
         t->wake_pending = 0;
         t->proc = proc;
+        t->affinity = this_cpu()->cur ? this_cpu()->cur->affinity : ~0u;
         t->state = TASK_READY;
         enqueue(t);
         id = i;
@@ -327,9 +402,9 @@ sched_start(void)
             return;
         }
 
-        struct task *t = dequeue();
+        struct task *t = dequeue(pc->id);
         if (!t) {
-            if (running_count == 0 && blocked_count == 0) {
+            if (!runq_head && running_count == 0 && blocked_count == 0) {
                 /* Queue empty, nothing running, nothing parked: the system
                  * has quiesced. Signal every cpu to leave its scheduler. */
                 shutdown = 1;
@@ -369,6 +444,7 @@ sched_start(void)
         if (done->proc && idle_hook)
             idle_hook();
         unsigned char *free1 = NULL, *free2 = NULL;
+        int elsewhere = 0;      /* requeued, but not for this cpu */
 
         f = lock_irq();
         running_count--;
@@ -376,6 +452,7 @@ sched_start(void)
             /* Yielded or exec'd. Its sp is saved now, so it is safe to let
              * another cpu pick it up. */
             enqueue(done);
+            elsewhere = !allowed(done, pc->id);
         } else if (done->state == TASK_BLOCKED) {
             /* Parked on an event. Its sp is saved now, so a wake may re-queue
              * it. If a wake raced in before it parked, honour that instead of
@@ -384,6 +461,7 @@ sched_start(void)
                 done->wake_pending = 0;
                 done->state = TASK_READY;
                 enqueue(done);
+                elsewhere = !allowed(done, pc->id);
             } else {
                 done->parked = 1;
                 blocked_count++;
@@ -398,6 +476,8 @@ sched_start(void)
             pc->reap = NULL;
         }
         unlock_irq(f);
+        if (elsewhere)
+            smp_wake_all();     /* the cpu it may use could be idle */
 
         /* Free outside the lock: kfree takes the heap lock, and the ordering
          * is always scheduler-lock-then-heap-lock elsewhere, never the

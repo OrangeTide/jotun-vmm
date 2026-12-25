@@ -93,6 +93,7 @@ static int      g_three;        /* 4K: a level-1 root above the level-2 (3 level
 
 /* Physical frame allocator: a free list threaded through the free frames. */
 static uint64_t free_head;
+static uint64_t nfree;                  /* frames on the free list */
 static int      physmap_on;                 /* phys_to_virt uses the physmap once set */
 
 /* Spinlocks for the frame/ASID allocator and page-fault path, padded onto
@@ -161,6 +162,7 @@ phys_init(uint64_t lo, uint64_t hi)
         f -= VM_PAGE;
         *(uint64_t *)phys_to_virt(f) = free_head;
         free_head = f;
+        nfree++;
     }
 }
 
@@ -194,6 +196,7 @@ phys_alloc(void)
             __asm__ volatile ("wfi");
     }
     free_head = next;
+    nfree--;
     mm_release(lk);
     uint8_t *zv = phys_to_virt(f);
     memset(zv, 0, VM_PAGE);
@@ -238,6 +241,7 @@ phys_free(uint64_t frame)
     unsigned long lk = mm_acquire();
     *(uint64_t *)v = free_head;
     free_head = frame;
+    nfree++;
     mm_release(lk);
 }
 
@@ -904,4 +908,29 @@ vmspace_clone(vmspace_t src)
     }
     __asm__ volatile ("dsb ish; isb" ::: "memory");
     return c.dst;
+}
+
+/* Free frames in the pool, and frames mapped in as's user window. */
+uint64_t
+phys_free_pages(void)
+{
+    return nfree;
+}
+
+static void
+count_one(uint64_t va, uint64_t *pte, void *arg)
+{
+    (void)va;
+    (void)pte;
+    ++*(uint64_t *)arg;
+}
+
+uint64_t
+vmspace_resident(vmspace_t as)
+{
+    uint64_t n = 0;
+
+    if (as)
+        user_walk(as, count_one, &n);
+    return n;
 }

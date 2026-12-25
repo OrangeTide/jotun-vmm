@@ -78,4 +78,8 @@ const char *boot_cwd(uint32_t *len);
  * NULL for root. Not NUL-terminated; *len receives its length in bytes. */
 const char *boot_user(uint32_t *len);
 
+/* Nonzero when verbose guest diagnostics are enabled (cmdline contains
+ * "debug" or "jotun.debug", or guest env contains "JOTUN_DEBUG=1"). */
+int boot_debug(void);
+
 #endif /* LIBOS_BOOT_H */

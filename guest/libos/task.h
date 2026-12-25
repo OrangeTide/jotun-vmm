@@ -8,6 +8,8 @@
 #ifndef LIBOS_TASK_H
 #define LIBOS_TASK_H
 
+#include <stdint.h>
+
 typedef void (*task_fn)(void);
 
 /* The task-table size, so other subsystems can size per-task arrays. It bounds
@@ -81,6 +83,18 @@ void task_wake(int id);
 
 /* The id of the running task. Valid only inside a task, not the scheduler. */
 int task_self(void);
+
+/* Whether a task is parked in task_block, and how many vcpus are running the
+ * scheduler. Snapshots, for reporting. */
+int task_is_blocked(int id);
+int task_ncpu(void);
+
+/* The cpu running the caller, and the set of online cpus a task may run on (one
+ * bit each; a new task inherits its creator's). Setting a mask with no online
+ * cpu returns -1. A running task moves the next time it is scheduled. */
+int task_cpu(void);
+uint64_t task_affinity(int id);
+int task_set_affinity(int id, uint64_t mask);
 
 /* Register a hook the scheduler calls on an event interrupt and whenever an
  * idle cpu is woken. A subsystem (net, draw) uses it to wake its own parked

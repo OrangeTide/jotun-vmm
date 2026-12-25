@@ -1,4 +1,4 @@
-/* p9srv.h : a minimal read-only 9P2000 server.
+/* p9srv.h : a 9P2000.L server.
  *
  * The server owns the protocol, the fid table, and message encoding. It is
  * backend-agnostic: a backend resolves the root, walks a name, lists a
@@ -66,6 +66,10 @@ struct p9_backend {
     int  (*create)(void *ctx, const struct p9_node *dir, const char *name,
                    uint32_t perm, struct p9_node *out);
     int  (*truncate)(void *ctx, const struct p9_node *file, uint64_t len);
+    /* Optional. Set the low nine permission bits. hostfd is the descriptor openh
+     * gave for this fid, or -1; it is preferred, as the name may have moved. */
+    int  (*chmodf)(void *ctx, const struct p9_node *node, int hostfd,
+                   uint32_t mode);
     int  (*removef)(void *ctx, const struct p9_node *node);
     /* Move oldname under olddir to newname under newdir, replacing an existing
      * destination. Both directories belong to this backend (the server and the
