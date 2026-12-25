@@ -431,9 +431,9 @@ Status (done):
   resource size from `Content-Range`). An origin may mix a pack with loose
   objects: an object absent from the index falls back to a loose GET, and an
   origin with no pack (or a server that ignores `Range`) pulls loose as before.
-  The walk also learned to descend a jimage, enqueuing each per-arch root tree,
+  The walk also learned to descend an imageset, enqueuing each per-arch root tree,
   so a multi-arch image pulls every arch with the shared objects transferred
-  once (this is what makes an M11 jimage bundle pullable at all).
+  once (this is what makes an M11 imageset bundle pullable at all).
 - M8.6: key rotation. A topic name is the hash of its key, so a key is never
   changed in place; rotation is an endorsement from the retiring key to its
   successor. The publisher puts a record on the retiring key's reserved
@@ -622,7 +622,7 @@ filesystem, docker-image style, and that spans several CPU architectures. A
 pull delivers a complete, signed, bootable image in one object set. Depends on
 M3 and M8.
 
-What landed: image identity is a small typed CAS object, a jimage manifest,
+What landed: image identity is a small typed CAS object, an imageset manifest,
 that names a root tree hash per architecture. The object's own hash is the
 distributable image id. Each arch root is an independent tree, so in the
 content-addressed store arch-neutral files and whole identical subtrees are
@@ -632,22 +632,22 @@ and a multi-arch image, only transfers the objects that are missing.
 - Host read path. `p9smolvfs_open` takes an arch token (uname-style `x86_64` /
   `aarch64`, fixed at build time from `__x86_64__` / `__aarch64__`, since KVM
   and HVF both run the host CPU). When the resolved ref or pinned hash names a
-  jimage object it selects the matching arch row and serves that root; an
+  imageset object it selects the matching arch row and serves that root; an
   ordinary tree root is served directly as before (so existing bundles are
   unchanged). The kernel is lifted from `boot/kernel` inside the served root;
   `elf_load_mem` loads it from memory. A command-line kernel still overrides for
   development, and the historical `test_guest.elf` default still boots a bare
-  run. A pinned jimage hash composes with M10.4, giving an immutable image
+  run. A pinned imageset hash composes with M10.4, giving an immutable image
   snapshot.
-- jimage format. An RFC 822 / deb822 style text object: a magic line `jimage
+- imageset format. An RFC 822 / deb822 style text object: a magic line `imageset
   <version>`, then `key value` fields where a line beginning with whitespace
   folds onto the previous field (so a `note` may span lines), blank lines are
   ignored, and unknown keys are skipped for forward growth. The host reads only
-  the version line and the `arch <token> <root-hash>` rows; `name`, `version`,
-  `upstream`, and `note` are informational. See `doc/jimage-format.md`.
+  the version line and the `variant <token> <root-hash>` rows; `name`, `version`,
+  `upstream`, and `note` are informational. See `doc/imageset-format.md`.
 - Build path. `jbundle` mirrors a staging directory per arch into the depot
   (preserving nested directories, so `boot/kernel` lands where the host looks),
-  then writes the jimage object and commits the ref. Entry uid/gid/mtime are
+  then writes the imageset object and commits the ref. Entry uid/gid/mtime are
   zeroed so the same inputs always hash the same way. `make bundle` builds a
   multi-arch image by default: the native arch reuses the tested `libos.elf` /
   `hello.elf`, and every other arch is cross-built with clang and lld.
@@ -679,7 +679,7 @@ relitigated later):
   have no serialisable form. The cooperative model sidesteps both.
 - A snapshot is a flat file for the first cut, not CAS objects. Simpler, with no
   dedup against the bundle; revisit CAS storage (chunked, content-addressed,
-  signable and pullable like a jimage) only if snapshots are distributed.
+  signable and pullable like an imageset) only if snapshots are distributed.
 - Live sockets are not preserved: the guest re-establishes connections on
   resume. A snapshot therefore captures a guest's own state, not its external
   I/O, which suits the cooperative model.
@@ -698,7 +698,7 @@ entries, the grafted name, and `net`). Each operation routes to the backend that
 owns the node, tagged by the top bit of the qid path; the same bit keeps the two
 trees' qids disjoint, so the 9P client never confuses a base file with a graft
 file. The manifest gains `mount <name> <bundle> <ref> [subtree]`, and the shared
-bundle resolves a ref, a pinned hash, or a jimage exactly as the guest's own
+bundle resolves a ref, a pinned hash, or an imageset exactly as the guest's own
 bundle does, so a snapshot can be pinned for a stable shared tree. Serving a
 second smolvfs bundle in one guest needed the per-open context fix (each
 `p9smolvfs_open` now owns its context rather than a single file-scope one).

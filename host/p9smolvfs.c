@@ -12,7 +12,7 @@
 
 #include "cas.h"
 #include "cas-tree.h"
-#include "jimage.h"
+#include "cas-imageset.h"
 
 /* Walk a slash-separated subtree from the given tree hash, following only
  * directories, and write the resulting tree hash into cur. Returns 0 on
@@ -205,10 +205,10 @@ is_root_hash(const char *s)
     return n == CAS_HASH_HEX;
 }
 
-/* If c->root names a jimage manifest object, replace it with the root tree for
- * `arch`. Leaves c->root untouched when it is an ordinary tree. Returns 0 on
- * success, -1 if the object is a jimage this host cannot use (bad format or no
- * row for arch). */
+/* If c->root names an imageset manifest object, replace it with the root tree
+ * for `arch`. Leaves c->root untouched when it is an ordinary tree. Returns 0 on
+ * success, -1 if the object is an imageset this host cannot use (bad format or
+ * no row for arch). */
 static int
 resolve_image(struct smolctx *c, const char *arch)
 {
@@ -217,20 +217,20 @@ resolve_image(struct smolctx *c, const char *arch)
 
     if (cas_open_object(c->store, &cf, c->root, type, sizeof type) != CAS_OK)
         return 0;                       /* not readable as a typed object: treat as a tree */
-    if (strcmp(type, JIMAGE_TYPE) != 0) {
+    if (strcmp(type, CAS_IMAGESET_TYPE) != 0) {
         cas_close(&cf);
         return 0;                       /* an ordinary tree root */
     }
 
-    struct jimage im;
-    int ok = jimage_parse((const char *)cf.data, cf.len, &im) == 0;
+    struct imageset im;
+    int ok = imageset_parse((const char *)cf.data, cf.len, &im) == 0;
     cas_close(&cf);
     if (!ok) {
         fprintf(stderr, "[9p] image manifest is malformed or unsupported\n");
         return -1;
     }
 
-    const char *r = jimage_root_for(&im, arch ? arch : "");
+    const char *r = imageset_root_for(&im, arch ? arch : "");
     if (!r) {
         fprintf(stderr, "[9p] image has no variant for arch '%s'\n",
                 arch ? arch : "");
@@ -267,8 +267,8 @@ p9smolvfs_open(const char *depot, const char *ref, const char *subtree,
         goto fail;
     }
 
-    /* The resolved object is either a root tree (serve it) or a jimage manifest
-     * that points at a root tree per arch (select this host's). */
+    /* The resolved object is either a root tree (serve it) or an imageset
+     * manifest that points at a root tree per arch (select this host's). */
     if (resolve_image(c, arch) != 0)
         goto fail;
 

@@ -8,7 +8,7 @@
 
 /* Open a smolvfs depot, resolve ref to its root tree, and confine the served
  * root to the given subtree (empty or "/" serves the whole tree). ref may name
- * a ref, a pinned root tree hash, or a jimage manifest object; a jimage selects
+ * a ref, a pinned root tree hash, or an imageset manifest object; an imageset selects
  * the root tree matching `arch` (uname-style, e.g. "x86_64"). On success
  * returns the backend and stores a context pointer in *ctx_out. Returns NULL if
  * the depot cannot be opened, the ref does not resolve, the image has no such

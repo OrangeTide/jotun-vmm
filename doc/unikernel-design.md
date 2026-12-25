@@ -240,15 +240,15 @@ boot the guest, then serves the rest as the filesystem, so one signed object set
 packages the kernel and its filesystem together.
 
 One image can span several CPU architectures. Image identity is a small text
-object in the store, a jimage manifest, that names a root tree hash per arch;
+object in the store, an imageset manifest, that names a root tree hash per arch;
 the object's own hash is what gets distributed. The host selects the row for its
 own arch, serves that root, and lifts boot/kernel from it. Because each arch
 root is an independent tree in a content-addressed store, arch-neutral files and
 whole identical subtrees are shared across arches, so a multi-arch image costs
 little more than the arch-specific binaries, and migrating between arches
-transfers only the objects that are missing. A ref may point at a jimage object
-or at a plain root tree, and the jimage object can be pinned by hash for an
-immutable snapshot. The format and the builder are in doc/jimage-format.md.
+transfers only the objects that are missing. A ref may point at an imageset
+object or at a plain root tree, and the imageset object can be pinned by hash for
+an immutable snapshot. The format and the builder are in doc/imageset-format.md.
 
 The manifest ties these together. One manifest, read by the host at launch,
 names the bundle, the subtree within it the guest may see, the init program and

@@ -61,6 +61,12 @@ enum {
 #define P9_QTFILE   0x00u
 #define P9_DMDIR    0x80000000u
 
+/* Widths of the major and minor fields of a Linux device number, the bound a
+ * device-node value in an image tree must fit. jbundle validates --node and a
+ * stored "major:minor" blob against these. */
+#define P9_MAJOR_MAX 0xfffu
+#define P9_MINOR_MAX 0xfffffu
+
 #define P9_NOFID    0xffffffffu
 #define P9_NOTAG    0xffffu
 #define P9_OREAD    0u              /* open mode: read only */

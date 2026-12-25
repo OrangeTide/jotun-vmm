@@ -177,7 +177,7 @@ Worked builds:
 
 Formats:
 
-- [`doc/jimage-format.md`](doc/jimage-format.md) - the single-file image format.
+- [`doc/imageset-format.md`](doc/imageset-format.md) - the single-file image format.
 
 ## Layout
 

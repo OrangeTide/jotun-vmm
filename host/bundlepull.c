@@ -4,7 +4,7 @@
 
 #include "http.h"
 
-#include "jimage.h"
+#include "cas-imageset.h"
 
 #include "cas.h"
 #include "cas-pack.h"
@@ -362,11 +362,28 @@ enqueue_child(struct hset *seen, char (**stack)[CAS_HASH_HEX + 1],
     return 0;
 }
 
+struct walk_imageset_ctx {
+    struct hset *seen;
+    char (**stack)[CAS_HASH_HEX + 1];
+    size_t *sp, *scap;
+};
+
+static int
+walk_imageset_ref(enum cas_imageset_ref_kind kind, const char *variant,
+                  const char *hash, void *ctx)
+{
+    struct walk_imageset_ctx *wc = ctx;
+
+    (void)kind;
+    (void)variant;
+    return enqueue_child(wc->seen, wc->stack, wc->sp, wc->scap, hash) != 0;
+}
+
 /* Walk the object set reachable from root, fetching and verifying each missing
- * object. A tree or htree's children are enqueued after the node is present; a
- * jimage's per-arch root trees are enqueued the same way, so a multi-arch image
- * pulls every arch and the content-addressed objects shared between arches
- * transfer once. */
+ * object. A tree or htree's children are enqueued after the node is present; an
+ * imageset's per-arch root trees and config blobs are enqueued the same way, so
+ * a multi-arch image pulls every arch and the content-addressed objects shared
+ * between arches transfer once. */
 static int
 walk_objects(const struct http_url *origin, struct cas *store,
              struct cas_tree *ct, const struct pack_index *idx,
@@ -402,19 +419,16 @@ walk_objects(const struct http_url *origin, struct cas *store,
         if (cas_open_object(store, &cf, hash, type, sizeof type) != CAS_OK)
             continue;
 
-        /* A jimage names a root tree per architecture; enqueue each one. */
-        if (strcmp(type, "jimage") == 0) {
-            struct jimage im;
-            int ok = jimage_parse((const char *)cf.data, cf.len, &im) == 0;
+        /* An imageset names a root tree and, in version 2, a run configuration
+         * per architecture; enqueue every hash it names. */
+        if (strcmp(type, "imageset") == 0) {
+            struct walk_imageset_ctx wc = { &seen, &stack, &sp, &scap };
+            int wrc = cas_imageset_walk(cf.data, cf.len, walk_imageset_ref, &wc);
             cas_close(&cf);
-            if (!ok) {
-                fprintf(stderr, "bundle: cannot parse jimage %s\n", hash);
+            if (wrc != CAS_OK) {
+                fprintf(stderr, "bundle: cannot parse imageset %s\n", hash);
                 goto done;
             }
-            for (int i = 0; i < im.narch; i++)
-                if (enqueue_child(&seen, &stack, &sp, &scap,
-                                  im.archs[i].root) != 0)
-                    goto done;
             continue;
         }
 
