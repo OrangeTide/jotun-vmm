@@ -840,7 +840,17 @@ vmspace_new(void)
     /* Carry this space's ASID in the handle so every switch to it uses the same
      * ASID and its not-global user entries survive the scheduler's TTBR0 reloads;
      * tbl() masks the ASID off to recover the table address. */
-    return root | (asid_alloc() << 48);
+    uint64_t asid = asid_alloc();
+    if (asid == 0) {
+        /* The ASID space is exhausted (more live address spaces than the 255
+         * usable ASIDs). Running with ASID 0 would alias this space with the
+         * kernel map and every other exhausted space in the TLB -- switches do
+         * no flush and rely on the ASID alone -- and silently corrupt memory.
+         * Fail cleanly instead; the caller turns this into ENOMEM. */
+        vmspace_destroy(root);
+        return 0;
+    }
+    return root | (asid << 48);
 }
 
 /* Boot-time translation tables, built like a process map but with no user
