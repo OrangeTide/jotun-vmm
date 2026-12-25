@@ -786,6 +786,57 @@ draw frames to browsers. It was display work and was dropped with the display
 subsystem in v0.34.0. See CHANGELOG.md. Serving Linux guests over the network is
 unscoped.
 
+## M16: the Linux-compatible process model (done, ongoing)
+
+Goal: run unmodified Linux userlands in a guest, from single static binaries to
+a full distro rootfs and a toolchain that builds real projects in place. This is
+the milestone that reversed the original single-trust-domain design: hosting
+arbitrary processes made ordinary Unix isolation worth its keep.
+
+What landed:
+- Per-process address spaces and a privilege split. Each process gets a private
+  address space over shared kernel and device mappings (`vmspace.h`,
+  `vmrange.c`), with a demand-paging fault policy (`vm_fault.c`) and real page
+  tables that switch on context switch (CR3 on x86-64, TTBR0_EL1 on arm64). The
+  MMU is on, and processes run unprivileged (ring 3, EL0) with kernel memory
+  mapped supervisor-only; the kernel reaches user memory only through the
+  `uaccess.S` trampolines. The guarantees are named portably in `kprot.h`, each
+  backend reports which it enforces, and `kprot=require`/`kprot.test` refuse to
+  run or self-test the violations. This replaces section 3 of the design doc;
+  see `guest-security.md`.
+- A Linux syscall layer over a VFS and a ramfs. Roughly a hundred syscalls,
+  including `fork`/`clone`/`execve`, threads, and `posix_spawn`. See
+  `linux-syscalls.md`.
+- Dynamic glibc from host mounts. A `p9hostdir` backend serves a host directory
+  into the guest, so `sed`, `gawk`, `make`, `bash` and the host toolchain run
+  with the host's own libraries and binaries. See `dynamic-binaries.md` and
+  `linux-compat-bringup.md`.
+- A writable overlay with per-process working directory, symlinks, and
+  exec-from-overlay, so a build can create and run its own files over a
+  read-only mount.
+- Signals. Caught handlers delivered at the syscall boundary (`rt_sigframe`,
+  `rt_sigreturn`, the SA_* flags, userspace EINTR) and catchable CPU faults
+  (SIGSEGV/SIGFPE/SIGILL with `si_addr`), plus `setitimer`/SIGALRM and
+  SIGCHLD-on-exit. See `signals.md`.
+- Preemption. Linux user threads are preemptible through an in-kernel APIC on
+  x86-64 and the vGIC on arm64, while the kernel stays cooperative; default-on
+  on both arches. See `preemption.md`.
+- AF_UNIX stream sockets, on a typed-fd backend that replaced the per-fd boolean
+  flags, wired into poll/epoll.
+- Guest user isolation. Multiple guest users isolated by enforced Unix file
+  permissions, with ownership checks on `/proc` and `kill`, a real entropy
+  source, and full FP-state save across task switches. See `guest-security.md`.
+- Real workloads built and run in place, on x86-64/KVM, arm64/KVM (Pi 4) and
+  arm64/HVF (Apple): Node.js v26 and Redis 7.4 (which then serves clients over
+  AF_UNIX), a Linux 6.12 kernel built from source on all three configs, and
+  autotools `./configure` against host-mounted sources. A distro rootfs (Alpine
+  busybox, Debian) boots through the manifest `rootfs host:<path>` line. See
+  `dynamic-binaries.md` and `kernel-build.md`.
+
+Deferred: `timerfd` and `alarm`; a macOS/HVF corruption when an async IRQ lands
+during `fork`/`exec`/`reap`, which blocks a reliable interactive shell on that
+backend but not builds (run without `JOTUN_HZ`).
+
 ## Cross-cutting concerns
 
 - The per-guest manifest is the sandbox's control surface. It appears at M3,

@@ -341,6 +341,10 @@ Rate limits are not yet implemented.
 
 ## 9. Staged roadmap
 
+All five stages below are complete, as is a large body of Linux-compatibility
+work that followed them. See `roadmap.md` for the milestone history (M0 onward),
+including the M16 work that added the per-process process model of section 3.
+
 1. Define and build the transport ABI: rings, doorbell, Xen style event
    channels, host event injection on both backends.
 2. Retarget the JOS 9P client and namespace onto the ring. The host runs a 9P
