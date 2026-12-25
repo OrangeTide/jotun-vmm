@@ -181,21 +181,27 @@ static int          kheap_live;
 
 #define KHEAP_CHUNK  0x200000ULL            /* map at least 2 MiB per growth */
 
+static inline int
+in_physmap(uint64_t p)
+{
+    return (p >= VM_USER_LO && p < VM_USER_HI) || p >= VM_HIGH_RAM_BASE;
+}
+
 void *
 phys_to_virt(uint64_t p)
 {
-    /* Only frames in the user-window physical range need the physmap: a process
-     * map replaces the identity mapping of [VM_USER_LO, VM_USER_HI) with its
-     * private user pages, so a frame there is unreachable by its physical address
-     * and the physmap at VM_PHYSMAP reaches it instead. Everything else stays
-     * identity-mapped in every map, so heap access does not depend on the
-     * physmap. */
-    if (physmap_on && p >= VM_USER_LO && p < VM_USER_HI)
+    /* A process map replaces the identity mapping of [VM_USER_LO, VM_USER_HI)
+     * with its private pages, and high RAM has no identity mapping, so frames in
+     * either are reached through the physmap. Everything else stays
+     * identity-mapped in every map, so heap access does not depend on it. */
+    if (physmap_on && in_physmap(p))
         return (void *)(uintptr_t)(VM_PHYSMAP + p);
     return (void *)(uintptr_t)p;
 }
 
-static uint64_t g_pool_lo, g_pool_hi;   /* frame-allocator bounds, for the guard */
+static uint64_t g_pool_lo, g_pool_hi;   /* low frame-allocator bounds */
+static uint64_t g_high_lo, g_high_hi;   /* high RAM bounds [4 GiB, ...) */
+static uint64_t g_high_next;            /* bump cursor for untouched high RAM */
 
 void
 phys_init(uint64_t lo, uint64_t hi)
@@ -204,6 +210,7 @@ phys_init(uint64_t lo, uint64_t hi)
     hi &= ~(VM_PAGE - 1);
     g_pool_lo = lo;
     g_pool_hi = hi;
+    g_high_lo = g_high_hi = g_high_next = 0;
     free_head = 0;
     for (uint64_t f = hi; f >= lo + VM_PAGE; ) {
         f -= VM_PAGE;
@@ -213,12 +220,34 @@ phys_init(uint64_t lo, uint64_t hi)
     }
 }
 
+void
+phys_add_range(uint64_t lo, uint64_t hi)
+{
+    lo = (lo + VM_PAGE - 1) & ~(VM_PAGE - 1);
+    hi &= ~(VM_PAGE - 1);
+    if (hi <= lo)
+        return;
+    unsigned long lk = mm_acquire();
+    g_high_lo = lo;
+    g_high_hi = hi;
+    g_high_next = lo;
+    nfree += (hi - lo) / VM_PAGE;
+    mm_release(lk);
+}
+
 uint64_t
 phys_alloc(void)
 {
     unsigned long lk = mm_acquire();
     uint64_t f = free_head;
     if (f == 0) {
+        if (g_high_next < g_high_hi) {
+            f = g_high_next;
+            g_high_next += VM_PAGE;
+            nfree--;
+            mm_release(lk);
+            goto zero_frame;
+        }
         mm_release(lk);
         return 0;
     }
@@ -228,7 +257,9 @@ phys_alloc(void)
      * Handing that out would let a copy clobber whatever lives there (a kernel
      * stack in the heap band, say), so catch it here where the chain is still
      * intact rather than downstream. A healthy list never trips this. */
-    if (f < g_pool_lo || f >= g_pool_hi || (f & (VM_PAGE - 1)) != 0) {
+    int ok = ((f >= g_pool_lo && f < g_pool_hi) ||
+              (f >= g_high_lo && f < g_high_hi)) && (f & (VM_PAGE - 1)) == 0;
+    if (!ok) {
         mm_release(lk);
         con_puts("\n*** phys_alloc: out-of-pool frame ***\n  f=");
         con_puthex(f);
@@ -245,6 +276,7 @@ phys_alloc(void)
     free_head = next;
     nfree--;
     mm_release(lk);
+zero_frame:;
     uint8_t *zv = phys_to_virt(f);
     memset(zv, 0, VM_PAGE);
     /* The zero above is written through the non-cacheable physmap. The next
@@ -258,7 +290,7 @@ phys_alloc(void)
      * The caches are physically tagged, so this reaches the lines whatever VA
      * loaded them. Invalidate, not clean-and-invalidate: a stale line must be
      * dropped, never written back over the zero. */
-    if (physmap_on && f >= VM_USER_LO && f < VM_USER_HI) {
+    if (physmap_on && in_physmap(f)) {
         __asm__ volatile ("dsb ish" ::: "memory");
         for (uint64_t off = 0; off < VM_PAGE; off += 64)
             __asm__ volatile ("dc ivac, %0" : : "r"(zv + off) : "memory");
@@ -280,7 +312,7 @@ phys_free(uint64_t frame)
      * clobber it and splice a live frame into the list. Clean and invalidate the
      * frame by address first (the caches are physically tagged, so this reaches
      * the lines whatever VA dirtied them), then write the link into clean RAM. */
-    if (physmap_on && frame >= VM_USER_LO && frame < VM_USER_HI) {
+    if (physmap_on && in_physmap(frame)) {
         for (uint64_t off = 0; off < VM_PAGE; off += 64)
             __asm__ volatile ("dc civac, %0" : : "r"(v + off) : "memory");
         __asm__ volatile ("dsb ish" ::: "memory");
@@ -759,6 +791,8 @@ vmspace_new(void)
         r[L1I(VM_PHYSMAP) + 1] = (0x40000000ULL & g_addr) | BLOCK_PHYS; /* GPA [1,2 GiB) */
         r[L1I(VM_PHYSMAP) + 2] = (0x80000000ULL & g_addr) | BLOCK_PHYS; /* GPA [2,3 GiB) */
         r[L1I(VM_PHYSMAP) + 3] = pp3 | D_TABLE;                       /* GPA [3,RAM top) */
+        for (uint64_t gpa = g_high_lo; gpa < g_high_hi; gpa += 0x40000000ULL)
+            r[L1I(VM_PHYSMAP + gpa)] = (gpa & g_addr) | BLOCK_PHYS;
         if (kheap_l2)
             r[L1I(VM_KHEAP_VA)] = kheap_l2 | D_TABLE;
         tbl_clean(l2lo);
@@ -793,6 +827,8 @@ vmspace_new(void)
         r[L2I(VM_PHYSMAP)] = l3_phys | D_TABLE;
         for (uint64_t off = L2_BLK; off < VM_RAM_SIZE; off += L2_BLK)
             r[L2I(VM_PHYSMAP + off)] = (off & g_addr) | BLOCK_PHYS;
+        for (uint64_t gpa = g_high_lo; gpa < g_high_hi; gpa += L2_BLK)
+            r[L2I(VM_PHYSMAP + gpa)] = (gpa & g_addr) | BLOCK_PHYS;
         for (int k = 0; k < kheap_nl3; k++)
             r[L2I(VM_KHEAP_VA) + k] = kheap_l3[k] | D_TABLE;
         tbl_clean(l3_lo);
@@ -902,6 +938,8 @@ arch_mmu_init(void)
         boot_root[L1I(VM_PHYSMAP) + 1] = (0x40000000ULL & g_addr) | BLOCK_PHYS;
         boot_root[L1I(VM_PHYSMAP) + 2] = (0x80000000ULL & g_addr) | BLOCK_PHYS;
         boot_root[L1I(VM_PHYSMAP) + 3] = (uint64_t)(uintptr_t)boot_tc | D_TABLE;
+        for (uint64_t gpa = g_high_lo; gpa < g_high_hi; gpa += 0x40000000ULL)
+            boot_root[L1I(VM_PHYSMAP + gpa)] = (gpa & g_addr) | BLOCK_PHYS;
     } else {
         /* 16 KiB: the root is the level-2 table; boot_ta/boot_tb are the two
          * straddle level-3 tables carrying only the kernel identity. The device
@@ -919,6 +957,8 @@ arch_mmu_init(void)
         boot_root[L2I(VM_PHYSMAP)] = (uint64_t)(uintptr_t)boot_tc | D_TABLE;
         for (uint64_t off = L2_BLK; off < VM_RAM_SIZE; off += L2_BLK)
             boot_root[L2I(VM_PHYSMAP + off)] = (off & g_addr) | BLOCK_PHYS;
+        for (uint64_t gpa = g_high_lo; gpa < g_high_hi; gpa += L2_BLK)
+            boot_root[L2I(VM_PHYSMAP + gpa)] = (gpa & g_addr) | BLOCK_PHYS;
     }
 
     __asm__ volatile ("dsb ish");

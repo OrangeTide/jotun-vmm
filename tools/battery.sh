@@ -57,6 +57,9 @@ fi
 echo "== kprot self-test"
 make -s linux-kprot || fail=1
 
+echo "== RAM above 4 GiB"
+make -s linux-highmem || fail=1
+
 for u in "" 1000:1000; do
     echo "== suite as ${u:-root}"
     make -s linux-smoke SMOKE_USER="$u" || fail=1

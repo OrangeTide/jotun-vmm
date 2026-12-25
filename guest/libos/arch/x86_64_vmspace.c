@@ -50,12 +50,19 @@ phys_to_virt(uint64_t p)
     return (void *)(uintptr_t)(physmap_on ? (VM_PHYSMAP + p) : p);
 }
 
+#define HIGH_PHYS_MAX_GIB 32
+static uint64_t high_phys_pd[HIGH_PHYS_MAX_GIB];
+static int      high_phys_ngib;
+static uint64_t high_next, high_end;
+
 void
 phys_init(uint64_t lo, uint64_t hi)
 {
     lo = (lo + VM_PAGE - 1) & ~(VM_PAGE - 1);
     hi &= ~(VM_PAGE - 1);
     free_head = 0;
+    high_next = high_end = 0;
+    high_phys_ngib = 0;
     /* Thread high-to-low so low frames are handed out first (tidier dumps). */
     for (uint64_t f = hi; f >= lo + VM_PAGE; ) {
         f -= VM_PAGE;
@@ -65,12 +72,54 @@ phys_init(uint64_t lo, uint64_t hi)
     }
 }
 
+void
+phys_add_range(uint64_t lo, uint64_t hi)
+{
+    lo = (lo + VM_PAGE - 1) & ~(VM_PAGE - 1);
+    hi &= ~(VM_PAGE - 1);
+    if (hi <= lo || lo < VM_HIGH_RAM_BASE)
+        return;
+    /* Pre-build shared 2 MiB physmap page directories for each GiB of high RAM
+     * (allocated from low RAM, which is identity-mapped at boot). */
+    int ngib = 0;
+    for (uint64_t base = lo; base < hi && ngib < HIGH_PHYS_MAX_GIB;
+         base += 0x40000000ULL, ngib++) {
+        uint64_t pd = phys_alloc();
+        if (!pd)
+            break;
+        uint64_t *pp = (uint64_t *)phys_to_virt(pd);
+        for (uint64_t i = 0; i < 512; i++) {
+            uint64_t gpa = base + (i << 21);
+            if (gpa < hi)
+                pp[i] = gpa | VM_P | VM_W | VM_PS | VM_NX;
+        }
+        high_phys_pd[ngib] = pd;
+    }
+    uint64_t mapped_hi = lo + ((uint64_t)ngib << 30);
+    if (mapped_hi > hi)
+        mapped_hi = hi;
+    unsigned long lk = mm_acquire();
+    high_phys_ngib = ngib;
+    high_next = lo;
+    high_end = mapped_hi;
+    nfree += (mapped_hi - lo) / VM_PAGE;
+    mm_release(lk);
+}
+
 uint64_t
 phys_alloc(void)
 {
     unsigned long lk = mm_acquire();
     uint64_t f = free_head;
     if (f == 0) {
+        if (high_next < high_end) {
+            f = high_next;
+            high_next += VM_PAGE;
+            nfree--;
+            mm_release(lk);
+            memset(phys_to_virt(f), 0, VM_PAGE);
+            return f;
+        }
         mm_release(lk);
         return 0;
     }
@@ -178,12 +227,15 @@ vmspace_new(void)
     }
 
     tbl(pml4)[0] = pdpt | VM_P | VM_W | VM_U;
+    uint64_t pbase = VM_PHYSMAP >> 30;
     for (int g = 0; g < 4; g++) {
-        tbl(pdpt)[g]     = pd_user[g] | VM_P | VM_W | VM_U;  /* [g GiB, g+1 GiB) */
-        tbl(pdpt)[4 + g] = pd_phys[g] | VM_P | VM_W;         /* physmap GPA g GiB */
+        tbl(pdpt)[g]         = pd_user[g] | VM_P | VM_W | VM_U;  /* [g GiB, g+1 GiB) */
+        tbl(pdpt)[pbase + g] = pd_phys[g] | VM_P | VM_W;         /* physmap GPA g GiB */
     }
+    for (int g = 0; g < high_phys_ngib; g++)
+        tbl(pdpt)[pbase + 4 + g] = high_phys_pd[g] | VM_P | VM_W;
     if (kheap_pd)
-        tbl(pdpt)[VM_KHEAP_VA >> 30] = kheap_pd | VM_P | VM_W;   /* [8 GiB, ...) */
+        tbl(pdpt)[VM_KHEAP_VA >> 30] = kheap_pd | VM_P | VM_W;   /* [128 GiB, ...) */
 
     /* The kernel image's own blocks ([0, VM_USER_LO), two of them) are not
      * 2 MiB blocks but page tables of 4 KiB pages, split between text
@@ -565,16 +617,18 @@ vmspace_destroy(vmspace_t as)
             phys_free(pte_frame(pd[pdi]));
     }
     /* The physmap page tables splitting the kernel image -- the only
-     * non-block entries in the physmap directories. */
+     * non-block entries in the physmap directories. High-RAM physmap
+     * directories (pbase + 4 + g) are shared across all spaces. */
+    uint64_t pbase = VM_PHYSMAP >> 30;
     for (int g = 0; g < 4; g++) {
-        uint64_t *pp = tbl(pte_frame(pdpt[4 + g]));
+        uint64_t *pp = tbl(pte_frame(pdpt[pbase + g]));
         for (int i = 0; i < 512; i++)
             if ((pp[i] & VM_P) && !(pp[i] & VM_PS))
                 phys_free(pte_frame(pp[i]));
     }
     for (int g = 0; g < 4; g++) {
-        phys_free(pte_frame(pdpt[g]));      /* pd_user[g]: [g GiB, g+1 GiB) */
-        phys_free(pte_frame(pdpt[4 + g]));  /* pd_phys[g]: physmap GPA g GiB */
+        phys_free(pte_frame(pdpt[g]));          /* pd_user[g]: [g GiB, g+1 GiB) */
+        phys_free(pte_frame(pdpt[pbase + g]));  /* pd_phys[g]: physmap GPA g GiB */
     }
     phys_free(pte_frame(tbl(as)[0]));   /* pdpt */
     phys_free(as);                      /* pml4 */

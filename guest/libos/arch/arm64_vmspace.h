@@ -11,7 +11,7 @@
  *   [VM_KHEAP_LO, VM_KHEAP_HI)  the kernel heap bootstrap band: identity, shared
  *   [VM_KHEAP_HI, RAM top)   vcpu stacks: identity, shared
  *   [VM_DEV_LO, VM_DEV_HI)   the device band (MMU as device): identity, shared
- *   [4 GiB, 4 GiB + RAM)     physmap: all RAM by physical address, with the
+ *   [4 GiB, 56 GiB)          physmap: all RAM by physical address, with the
  *                            kernel image's pages split so text is read-only there too
  *   [VM_KHEAP_VA, ...)       the kernel heap growth window: shared, demand-grown
  *
@@ -52,11 +52,11 @@
  * fault out as MMIO. 32 MiB == one 16 KiB-granule level-2 block. */
 #define VM_DEV_LO    0xE0000000ULL           /* 3.5 GiB, == RAM top */
 #define VM_DEV_HI    0xE2000000ULL           /* 3.5 GiB + 32 MiB */
-#define VM_PHYSMAP   0x100000000ULL          /* 4 GiB */
-/* The demand-grown kernel heap window at 8 GiB, well above the physmap (which
- * spans [4 GiB, 4 GiB + RAM)). Scattered pool frames are mapped contiguously
- * here, so a single large allocation still gets contiguous VA. */
-#define VM_KHEAP_VA  0x200000000ULL
+#define VM_PHYSMAP       0x100000000ULL      /* 4 GiB */
+#define VM_HIGH_RAM_BASE 0x100000000ULL      /* high RAM above 3.5-4 GiB MMIO hole */
+/* The demand-grown kernel heap window at 56 GiB, well above the physmap (which
+ * spans [4 GiB, 4 GiB + max_gpa), up to 52 GiB of GPA within the 64 GiB VA). */
+#define VM_KHEAP_VA      0xE00000000ULL
 
 typedef uint64_t vmspace_t;                 /* physical address of the L1 table */
 
@@ -80,6 +80,7 @@ int vmspace_cow(vmspace_t as, uint64_t va, int prot);
 void vmspace_fault_tlb(uint64_t va);
 
 void phys_init(uint64_t lo, uint64_t hi);
+void phys_add_range(uint64_t lo, uint64_t hi);
 uint64_t phys_alloc(void);
 void phys_free(uint64_t frame);
 uint64_t phys_free_pages(void);         /* frames left in the pool */

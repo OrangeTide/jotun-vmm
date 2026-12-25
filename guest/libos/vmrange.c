@@ -2,6 +2,7 @@
 #include "vmrange.h"
 
 #include "arch.h"
+#include "boot.h"
 #include "mem.h"
 #include "string.h"
 
@@ -99,8 +100,9 @@ vr_tag_at(const struct vranges *t, uint64_t va)
  * (frame / VM_PAGE), allocated lazily on the first fork/MAP_SHARED so
  * unshared workloads pay zero memory and a single null-check in phys_free.
  * Stored value is (refs - 1): 0 means unshared (ref 1), k means k + 1 refs. */
-#define PHYS_REF_MAX (1U << 20)         /* covers up to 4 GiB at 4 KiB pages */
+#define PHYS_REF_MIN (1U << 20)         /* covers at least 4 GiB at 4 KiB pages */
 static uint16_t *phys_refs;
+static uint64_t  phys_ref_max;
 static volatile int phys_refs_lock;
 
 static void
@@ -121,18 +123,25 @@ int
 phys_ref(uint64_t frame)
 {
     uint64_t idx = frame >> 12;
-    if (idx >= PHYS_REF_MAX)
-        return -1;
     pref_lock();
     if (!phys_refs) {
-        phys_refs = kmalloc(PHYS_REF_MAX * sizeof *phys_refs);
-        if (!phys_refs) {
+        uint64_t ram = boot_ram_size();
+        uint64_t max_gpa = ram > 0xE0000000ULL
+            ? 0x100000000ULL + (ram - 0xE0000000ULL)
+            : 0x100000000ULL;
+        uint64_t cap = max_gpa >> 12;
+        if (cap < PHYS_REF_MIN)
+            cap = PHYS_REF_MIN;
+        uint16_t *t = kmalloc(cap * sizeof *t);
+        if (!t) {
             pref_unlock();
             return -1;
         }
-        memset(phys_refs, 0, PHYS_REF_MAX * sizeof *phys_refs);
+        memset(t, 0, cap * sizeof *t);
+        phys_ref_max = cap;
+        __atomic_store_n(&phys_refs, t, __ATOMIC_RELEASE);
     }
-    if (phys_refs[idx] == 0xffff) {
+    if (idx >= phys_ref_max || phys_refs[idx] == 0xffff) {
         pref_unlock();
         return -1;
     }
@@ -148,7 +157,7 @@ phys_unref(uint64_t frame)
     if (!t)
         return 0;
     uint64_t idx = frame >> 12;
-    if (idx >= PHYS_REF_MAX)
+    if (idx >= phys_ref_max)
         return 0;
     pref_lock();
     if (t[idx] > 0) {
@@ -167,7 +176,7 @@ phys_refcount(uint64_t frame)
     if (!t)
         return 1;
     uint64_t idx = frame >> 12;
-    if (idx >= PHYS_REF_MAX)
+    if (idx >= phys_ref_max)
         return 1;
     return (int)__atomic_load_n(&t[idx], __ATOMIC_RELAXED) + 1;
 }

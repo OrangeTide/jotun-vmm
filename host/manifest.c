@@ -117,6 +117,36 @@ trim(char *s)
 }
 
 int
+manifest_parse_size(const char *s, uint64_t *out)
+{
+    if (!s || !*s)
+        return -1;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (end == s || v == 0)
+        return -1;
+    uint64_t mult = 1;
+    if (*end == '\0') {
+        mult = 1;
+    } else if (strcmp(end, "K") == 0 || strcmp(end, "k") == 0 ||
+               strcmp(end, "KiB") == 0 || strcmp(end, "KB") == 0) {
+        mult = 1024ULL;
+    } else if (strcmp(end, "M") == 0 || strcmp(end, "m") == 0 ||
+               strcmp(end, "MiB") == 0 || strcmp(end, "MB") == 0) {
+        mult = 1024ULL * 1024ULL;
+    } else if (strcmp(end, "G") == 0 || strcmp(end, "g") == 0 ||
+               strcmp(end, "GiB") == 0 || strcmp(end, "GB") == 0) {
+        mult = 1024ULL * 1024ULL * 1024ULL;
+    } else {
+        return -1;
+    }
+    if (v > UINT64_MAX / mult)
+        return -1;
+    *out = (uint64_t)v * mult;
+    return 0;
+}
+
+int
 manifest_load(const char *path, struct manifest *m)
 {
     FILE *f = fopen(path, "r");
@@ -259,6 +289,11 @@ manifest_load(const char *path, struct manifest *m)
         } else if (strcmp(key, "user") == 0) {
             /* "user <spec>": initial user ("uid[:gid]" or "user[:group]"). */
             copy_field(m->user, sizeof m->user, val);
+        } else if (strcmp(key, "memory") == 0) {
+            /* "memory <size>": guest RAM. An unreadable size is kept as an
+             * impossible one, so the boot is refused rather than undersized. */
+            if (manifest_parse_size(val, &m->memory_bytes) != 0)
+                m->memory_bytes = UINT64_MAX;
         } else if (strcmp(key, "env") == 0) {
             /* "env NAME=value": one environment entry for the init program.
              * Invalid lines are ignored, matching the tolerant parser. */

@@ -1794,6 +1794,13 @@ do_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags,
     return (long)va;
 }
 
+static uint64_t
+guest_ram(void)
+{
+    uint64_t ram = boot_ram_size();
+    return ram < VM_RAM_SIZE ? VM_RAM_SIZE : ram;
+}
+
 /* fds 0,1,2 are the console; higher fds are 9P-backed. */
 static struct lfd *
 fd_get(long fd)
@@ -2796,7 +2803,7 @@ proc_generate(const char *key, struct pgen *g)
         return 0;
     }
     if (strcmp(sub, "meminfo") == 0) {
-        uint64_t total_kb = VM_RAM_SIZE / 1024ULL;
+        uint64_t total_kb = guest_ram() / 1024ULL;
         uint64_t free_kb = (phys_free_pages() * VM_PAGE) / 1024ULL;
         if (free_kb > total_kb)
             free_kb = total_kb;
@@ -11119,7 +11126,7 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         memset(&st, 0, sizeof st);
         st.f_type = ftype;
         st.f_bsize = VM_PAGE;
-        st.f_blocks = VM_RAM_SIZE / VM_PAGE;
+        st.f_blocks = guest_ram() / VM_PAGE;
         st.f_bfree = phys_free_pages();
         st.f_bavail = st.f_bfree;
         st.f_files = RAMFS_MAX;
@@ -11200,16 +11207,17 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return 0;
     }
     case SYS_sysinfo: {
-        /* Report the configured RAM as total and a fixed free fraction, zero for
+        /* Report the configured RAM as total, what is free now, and zero for
          * everything else. cc1 reads this to size its garbage collector; the
          * numbers need only be plausible. struct sysinfo layout: uptime, three
-         * load averages, totalram, freeram, then fields this leaves zero. */
+         * load averages, totalram, freeram, seven words left zero, mem_unit. */
         if (a1) {
             uint64_t si[14];
             for (int i = 0; i < 14; i++)
                 si[i] = 0;
-            si[4] = VM_RAM_SIZE;                /* totalram */
-            si[5] = VM_RAM_SIZE / 2;            /* freeram (a plausible fraction) */
+            si[4] = guest_ram();                /* totalram */
+            si[5] = phys_free_pages() * VM_PAGE;/* freeram */
+            si[13] = 1;                         /* mem_unit: bytes */
             long e = copy_to_user((uint64_t)a1, si, sizeof si);
             if (e < 0)
                 return e;
@@ -12409,6 +12417,10 @@ linux_phys_init(void)
 {
     if (!phys_ready) {
         phys_init(LINUX_PROG_BASE, VM_USER_HI);
+        uint64_t ram = boot_ram_size();
+        if (ram > VM_RAM_SIZE)
+            phys_add_range(VM_HIGH_RAM_BASE,
+                           VM_HIGH_RAM_BASE + (ram - VM_RAM_SIZE));
         kheap_init();           /* heap now grows past the bootstrap band */
         linux_tables_init();
         task_add_event_hook(sleep_wake_hook);   /* wake timed sleepers on a tick */

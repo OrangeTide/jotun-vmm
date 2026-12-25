@@ -7,14 +7,15 @@
  * builder for a fresh address space that shares the kernel mappings but has a
  * private user window, and CR3 switching.
  *
- * Layout in every process address space (RAM is VM_RAM_SIZE, mapped at 0):
+ * Layout in every process address space (low RAM is VM_RAM_SIZE, mapped at 0;
+ * RAM beyond that sits above the device band, at VM_HIGH_RAM_BASE):
  *   [0, 0x400000)            kernel image: identity, shared
  *   [0x400000, VM_USER_HI)   the user window: private 4 KiB pages per process,
  *                            now crossing 1 GiB, so it spans two page directories
  *   [VM_KHEAP_LO, VM_KHEAP_HI)  the kernel heap bootstrap band: identity, shared
  *   [VM_KHEAP_HI, RAM top)   vcpu stacks: identity, shared
  *   [VM_DEV_LO, VM_DEV_HI)   the device MMIO band: identity, shared, unbacked
- *   [4 GiB, 4 GiB + RAM)     physmap: all RAM, so the kernel can reach any
+ *   [64 GiB, ...)            physmap: all RAM, so the kernel can reach any
  *                            frame by physical address regardless of CR3; its
  *                            first 4 MiB is split so kernel text is read-only there too
  *   [VM_KHEAP_VA, ...)       the kernel heap growth window: shared, demand-grown
@@ -57,12 +58,13 @@
  * mapped identity-present in every space so the guest reaches it under any CR3. */
 #define VM_DEV_LO    0xE0000000ULL           /* 3.5 GiB, == RAM top */
 #define VM_DEV_HI    0xE2000000ULL           /* 3.5 GiB + 32 MiB */
-#define VM_PHYSMAP   0x100000000ULL          /* 4 GiB */
-#define VM_PHYSMAP_PAGES (VM_RAM_SIZE / 0x200000ULL)  /* RAM in 2 MiB pages */
-/* The demand-grown kernel heap window at 8 GiB, well above the physmap (which
- * spans [4 GiB, 4 GiB + RAM)). Backed by scattered pool frames mapped
+#define VM_PHYSMAP       0x1000000000ULL     /* 64 GiB */
+#define VM_HIGH_RAM_BASE 0x100000000ULL      /* high RAM above 3.5-4 GiB MMIO hole */
+#define VM_PHYSMAP_PAGES (VM_RAM_SIZE / 0x200000ULL)  /* low RAM in 2 MiB pages */
+/* The demand-grown kernel heap window at 128 GiB, well above the physmap (which
+ * spans [64 GiB, 64 GiB + max_gpa)). Backed by scattered pool frames mapped
  * contiguously here, so a single large allocation still gets contiguous VA. */
-#define VM_KHEAP_VA  0x200000000ULL
+#define VM_KHEAP_VA      0x2000000000ULL
 
 /* Page-table entry flags. */
 #define VM_P   0x1ULL                       /* present */
@@ -98,6 +100,7 @@ void vmspace_fault_tlb(uint64_t va);
 
 /* Thread the physical frames in [lo, hi) onto the free list. Called once. */
 void phys_init(uint64_t lo, uint64_t hi);
+void phys_add_range(uint64_t lo, uint64_t hi);
 
 /* Allocate a zeroed 4 KiB frame (physical address), or 0 if none are free. */
 uint64_t phys_alloc(void);

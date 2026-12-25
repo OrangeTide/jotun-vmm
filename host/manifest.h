@@ -74,7 +74,14 @@ struct manifest {
      * "usb allow <vid>:<pid>"). */
     int  nusb;
     struct manifest_usb usb[MANIFEST_MAXUSB];
+
+    /* Guest RAM size in bytes ("memory <size>", e.g. 8G, 16384M). 0 = default. */
+    uint64_t memory_bytes;
 };
+
+/* Parse a memory size string ("8G", "16384M", "8GiB", or plain bytes).
+ * Returns 0 on success, -1 on invalid input. */
+int manifest_parse_size(const char *s, uint64_t *out);
 
 /* Parse the manifest file at path. Returns 0 on success, -1 on error. */
 int manifest_load(const char *path, struct manifest *m);

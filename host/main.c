@@ -64,7 +64,9 @@
  * stay below the x86 in-kernel IOAPIC/local-APIC MMIO at 0xfec00000/0xfee00000.
  * This must match VM_RAM_SIZE in the guest's per-arch vmspace headers, which
  * derive the window and physmap from it. */
-#define GUEST_RAM_SIZE (7ull * 512 * 1024 * 1024)      /* 3.5 GiB */
+#define GUEST_RAM_SIZE      (7ull * 512 * 1024 * 1024)      /* 3.5 GiB low RAM */
+#define GUEST_HIGH_RAM_BASE 0x100000000ull                  /* 4 GiB */
+#define GUEST_RAM_MAX       (32ull * 1024 * 1024 * 1024)    /* 32 GiB ceiling */
 
 /* Each vcpu gets its own 512 KiB stack, carved from the top of RAM downward, so
  * vcpus sharing one guest image do not clobber each other's stacks. */
@@ -112,8 +114,10 @@ struct vcpu_ctx {
 /* Guest physical memory as the host sees it, identity-mapped for now (guest
  * physical address N is host byte N of this buffer). */
 struct guest_mem {
-    uint8_t *base;
-    uint64_t size;
+    uint8_t *base;          /* low RAM [0, GUEST_RAM_SIZE) */
+    uint64_t size;          /* total RAM (low + high) */
+    uint8_t *high_base;     /* high RAM [4 GiB, 4 GiB + high_size), or NULL */
+    uint64_t high_size;     /* bytes of high RAM */
 };
 
 /* One guest domain: its VM and RAM, its vcpu table, and the devices that share
@@ -741,7 +745,8 @@ run_timer(void *arg)
 }
 
 /* Create one guest's VM and RAM: create the VM and map a fresh RAM buffer at
- * guest-physical address 0 (in two slots, which exercises the multi-slot path).
+ * guest-physical address 0 (in two slots, which exercises the multi-slot path),
+ * with any RAM beyond 3.5 GiB above the device band at 4 GiB.
  * Fills gp->vm and gp->gm. The kernel image is loaded separately, once the
  * bundle it may come from is open. Returns 0, or -1 on failure with anything
  * partially allocated already released. Each guest gets its own VM and buffer,
@@ -755,6 +760,22 @@ guest_vm_create(struct guest *gp)
         return -1;
     }
 
+    /* Low RAM is fixed; anything asked for beyond it goes above 4 GiB, rounded
+     * up to 32 MiB (the arm64 16 KiB-granule block size). */
+    uint64_t total_ram = gp->manifest.memory_bytes;
+    const char *env_mem = getenv("JOTUN_MEM");
+    if (env_mem && *env_mem && manifest_parse_size(env_mem, &total_ram) != 0)
+        total_ram = UINT64_MAX;
+    if (total_ram > GUEST_RAM_MAX) {
+        fprintf(stderr, "Guest memory must be a size up to %llu GiB, such as 8G\n",
+                GUEST_RAM_MAX >> 30);
+        vmm_vm_destroy(gp->vm);
+        gp->vm = NULL;
+        return -1;
+    }
+    uint64_t high_size = total_ram > GUEST_RAM_SIZE ? total_ram - GUEST_RAM_SIZE : 0;
+    high_size = (high_size + 0x1ffffffull) & ~0x1ffffffull;
+
     void *ram = mmap(NULL, GUEST_RAM_SIZE, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ram == MAP_FAILED) {
@@ -766,8 +787,34 @@ guest_vm_create(struct guest *gp)
     size_t half = GUEST_RAM_SIZE / 2;
     vmm_vm_map_memory(gp->vm, ram, 0, half);
     vmm_vm_map_memory(gp->vm, (char *)ram + half, half, GUEST_RAM_SIZE - half);
+
+    void *high_ram = NULL;
+    if (high_size) {
+        high_ram = mmap(NULL, high_size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (high_ram == MAP_FAILED) {
+            fprintf(stderr, "Failed to allocate high guest memory (%" PRIu64 " MiB)\n",
+                    high_size >> 20);
+            munmap(ram, GUEST_RAM_SIZE);
+            vmm_vm_destroy(gp->vm);
+            gp->vm = NULL;
+            return -1;
+        }
+        /* Map high RAM above the 3.5-4 GiB MMIO hole in 2 GiB chunks. */
+        uint64_t off = 0;
+        while (off < high_size) {
+            size_t chunk = (high_size - off) > (2ull << 30)
+                         ? (size_t)(2ull << 30) : (size_t)(high_size - off);
+            vmm_vm_map_memory(gp->vm, (char *)high_ram + off,
+                              GUEST_HIGH_RAM_BASE + off, chunk);
+            off += chunk;
+        }
+    }
+
     gp->gm.base = ram;
-    gp->gm.size = GUEST_RAM_SIZE;
+    gp->gm.size = GUEST_RAM_SIZE + high_size;
+    gp->gm.high_base = high_ram;
+    gp->gm.high_size = high_size;
     return 0;
 }
 
@@ -881,8 +928,13 @@ guest_vm_free(struct guest *gp)
         vmm_vm_destroy(gp->vm);
         gp->vm = NULL;
     }
+    if (gp->gm.high_base) {
+        munmap(gp->gm.high_base, gp->gm.high_size);
+        gp->gm.high_base = NULL;
+        gp->gm.high_size = 0;
+    }
     if (gp->gm.base) {
-        munmap(gp->gm.base, gp->gm.size);
+        munmap(gp->gm.base, GUEST_RAM_SIZE);
         gp->gm.base = NULL;
     }
 }
@@ -900,12 +952,9 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
 {
     gp->gid = gid;
 
-    if (guest_vm_create(gp) != 0)
-        return -1;
-
     /* A manifest, when given, is the full description of the guest domain: the
      * bundle and ref to serve, the subtree it is confined to, and the init
-     * arguments. It is stored in the guest so its strings outlive this call. */
+     * arguments. Load it before guest_vm_create so `memory` is known. */
     int have_manifest = 0;
     if (manifest_path) {
         if (manifest_load(manifest_path, &gp->manifest) == 0)
@@ -913,6 +962,9 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
         else
             fprintf(stderr, "[manifest] failed to load %s\n", manifest_path);
     }
+
+    if (guest_vm_create(gp) != 0)
+        return -1;
 
     const char *bundle, *ref, *subtree;
     int gargc;
