@@ -78,6 +78,7 @@
 #endif
 
 /* mmap flags and failure value. */
+#define MAP_SHARED    0x01
 #define MAP_PRIVATE   0x02
 #define MAP_FIXED     0x10
 #define MAP_TYPE      0x0f              /* shared or private; one is required */
@@ -85,6 +86,7 @@
 #define PROT_SEM      0x8               /* accepted, no effect */
 #define PROT_GROWSDOWN 0x01000000       /* mprotect: from the start of the mapping */
 #define MAP_ANONYMOUS 0x20
+#define MADV_DONTNEED 4
 #define MMAP_FAILED   (-LERR_NOMEM)
 
 /* The most argv (or envp) entries delivered to a Linux program. A compiler
@@ -399,6 +401,7 @@ enum fd_kind {
     FD_EVENTFD,                 /* an eventfd counter */
     FD_SOCK,                    /* an AF_UNIX socket endpoint */
     FD_PROC,                    /* a synthetic /proc file snapshot */
+    FD_TIMERFD,                 /* a timerfd expiration counter */
 };
 
 /* Refcounted snapshot buffer for an open /proc file, generated at open() time
@@ -427,6 +430,7 @@ struct lfd {
         int  devno;             /* which device (a DEV_* kind) when FD_DEV */
         int  epidx;             /* epoll pool index when FD_EPOLL */
         int  efdidx;            /* eventfd pool index when FD_EVENTFD */
+        int  tfdidx;            /* timerfd pool index when FD_TIMERFD */
         int  sidx;              /* usock pool index when FD_SOCK */
         int  pidx;              /* pipe pool index when FD_PIPE */
         int  ridx;              /* ramfs index when FD_RAM */
@@ -714,11 +718,15 @@ ofile_alloc(void)
     return NULL;
 }
 
+static void flock_release(struct ofile *of);
+
 static void
 ofile_unref(struct ofile *of)
 {
-    if (of && of->nref > 0)
-        of->nref--;
+    if (of && of->nref > 0) {
+        if (--of->nref == 0)
+            flock_release(of);
+    }
 }
 
 /* Trapframe field offsets, mirrored in arch/x86_64_linuxsys.S as TF_*. The
@@ -1459,8 +1467,23 @@ do_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags,
             return MMAP_FAILED;
     }
 
-    if (map_user(va, va + n, file ? PROT_READ | PROT_WRITE : want, VR_MMAP) != 0)
+    int shared = !file && (flags & MAP_SHARED);
+    if (map_user(va, va + n, file ? PROT_READ | PROT_WRITE : want,
+                 shared ? VR_SHARED : VR_MMAP) != 0)
         return MMAP_FAILED;
+    if (shared) {
+        /* Back every page of a shared anonymous mapping up front so a fork
+         * before either side touches the page still shares the same frame. */
+        for (uint64_t p = va; p < va + n; p += PAGE_SIZE) {
+            uint64_t f = phys_alloc();
+            if (!f || vmspace_map(cur_vmspace, p, f, want) != 0) {
+                if (f)
+                    phys_free(f);
+                (void)unmap_user(va, va + n);
+                return MMAP_FAILED;
+            }
+        }
+    }
     if (file) {
         long r = mmap_fill(fd, va, off, len);
         if (r == 0 && protect_user(va, va + n, want) != 0)
@@ -2677,11 +2700,12 @@ proc_generate(const char *key, struct pgen *g)
                 name = "[stack]";
             else if (v->tag == VR_SIGPAGE)
                 name = "[sigpage]";
-            pgen_printf(g, "%08llx-%08llx %c%c%cp 00000000 00:00 0 %s%s\n",
+            pgen_printf(g, "%08llx-%08llx %c%c%c%c 00000000 00:00 0 %s%s\n",
                         (unsigned long long)v->lo, (unsigned long long)v->hi,
                         v->prot & PROT_READ ? 'r' : '-',
                         v->prot & PROT_WRITE ? 'w' : '-',
                         v->prot & PROT_EXEC ? 'x' : '-',
+                        v->tag == VR_SHARED ? 's' : 'p',
                         name[0] ? "         " : "", name);
         }
         return 0;
@@ -3262,6 +3286,29 @@ do_write(long fd, uint64_t ubuf, unsigned long len)
     if (!f || !fd_mode_ok(f, 1))
         return -LERR_BADF;
     return fd_write_user(f, ubuf, len, NULL);
+}
+
+static long do_read(long fd, uint64_t ubuf, unsigned long count);
+
+static long
+do_readv(long fd, uint64_t uiov, long cnt)
+{
+    long total = 0;
+
+    if (cnt < 0 || cnt > 1024)          /* UIO_MAXIOV */
+        return -LERR_INVAL;
+    for (long i = 0; i < cnt; i++) {
+        struct iovec v;
+        long n = copy_from_user(&v, uiov + (uint64_t)i * sizeof v, sizeof v);
+        if (n == 0)
+            n = do_read(fd, (uint64_t)(uintptr_t)v.base, v.len);
+        if (n < 0)
+            return total ? total : n;
+        total += n;
+        if ((unsigned long)n < v.len)
+            break;
+    }
+    return total;
 }
 
 static long
@@ -4337,6 +4384,268 @@ do_epoll_wait(long epfd, uint64_t uevents, long maxevents, long timeout_ms)
     return rc;
 }
 
+/* Advisory whole-file locks (flock). Keyed by the normalized path's FNV-1a
+ * hash and owned by the open file description (struct ofile *), so dups and
+ * forks share one lock and closing the last fd drops it. */
+#define FLOCK_MAX 64
+struct flock_ent {
+    struct ofile *of;
+    uint64_t      key;
+    int           mode;                 /* 1=LOCK_SH, 2=LOCK_EX */
+};
+static struct flock_ent flocks[FLOCK_MAX];
+static int flock_wait_chan;
+
+static uint64_t
+flock_hash(const char *s)
+{
+    uint64_t h = 14695981039346656037ULL;
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+static void
+flock_release(struct ofile *of)
+{
+    int woke = 0;
+    for (int i = 0; i < FLOCK_MAX; i++)
+        if (flocks[i].of == of) {
+            flocks[i].of = NULL;
+            flocks[i].mode = 0;
+            woke = 1;
+        }
+    if (woke)
+        lx_wake_chan(&flock_wait_chan);
+}
+
+static long
+do_flock(long fd, int op)
+{
+    enum { LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8 };
+    struct lfd *f = fd_get(fd);
+    if (!f || !f->of)
+        return -LERR_BADF;
+    int cmd = op & ~LOCK_NB;
+    if (cmd != LOCK_SH && cmd != LOCK_EX && cmd != LOCK_UN)
+        return -LERR_INVAL;
+    if (cmd == LOCK_UN) {
+        flock_release(f->of);
+        return 0;
+    }
+    const char *path = f->of->dpath;
+    if (f->kind == FD_RAM)
+        path = ramfs[f->ridx].name;
+    uint64_t key = path[0] ? flock_hash(path) : (uint64_t)f->p9fid + 2;
+
+    for (;;) {
+        int conflict = 0, mine = -1, free_i = -1;
+        for (int i = 0; i < FLOCK_MAX; i++) {
+            if (!flocks[i].of) {
+                if (free_i < 0)
+                    free_i = i;
+                continue;
+            }
+            if (flocks[i].of == f->of) {
+                mine = i;
+                continue;
+            }
+            if (flocks[i].key == key &&
+                (cmd == LOCK_EX || flocks[i].mode == LOCK_EX))
+                conflict = 1;
+        }
+        if (!conflict) {
+            int idx = mine >= 0 ? mine : free_i;
+            if (idx < 0)
+                return -LERR_NOMEM;
+            flocks[idx].of = f->of;
+            flocks[idx].key = key;
+            flocks[idx].mode = cmd;
+            lx_wake_chan(&flock_wait_chan);
+            return 0;
+        }
+        if (op & LOCK_NB)
+            return -LERR_AGAIN;
+        lx_sleep_on(&flock_wait_chan);
+        signal_killpoint();
+        if (signal_deliverable())
+            return -LERR_RESTARTSYS;
+    }
+}
+
+/* timerfd: monotonic/realtime expiration counter, readable as uint64_t and
+ * pollable via poll/epoll. */
+#define TIMERFD_MAX 32
+struct ltimerfd {
+    int      used;
+    int      nref;
+    int      clockid;                   /* 0=REALTIME, 1=MONOTONIC */
+    uint64_t next_ns;                   /* 0 = disarmed; monotonic ns base */
+    uint64_t interval_ns;
+};
+static struct ltimerfd timerfds[TIMERFD_MAX];
+
+static uint64_t
+timerfd_check(struct ltimerfd *t, int consume)
+{
+    if (!t->next_ns)
+        return 0;
+    uint64_t now = guest_mono_ns();
+    if (now < t->next_ns)
+        return 0;
+    uint64_t exp = 1;
+    if (t->interval_ns)
+        exp += (now - t->next_ns) / t->interval_ns;
+    if (consume) {
+        if (t->interval_ns)
+            t->next_ns += exp * t->interval_ns;
+        else
+            t->next_ns = 0;
+    }
+    return exp;
+}
+
+static long
+timerfd_read(struct lfd *f, void *buf, unsigned long count)
+{
+    struct ltimerfd *t = &timerfds[f->tfdidx];
+    if (count < sizeof(uint64_t))
+        return -LERR_INVAL;
+    for (;;) {
+        uint64_t exp = timerfd_check(t, 1);
+        if (exp) {
+            memcpy(buf, &exp, sizeof exp);
+            return (long)sizeof exp;
+        }
+        if (f->oflags & O_NONBLOCK)
+            return -LERR_AGAIN;
+        lx_block();
+        signal_killpoint();
+        if (signal_deliverable())
+            return -LERR_RESTARTSYS;
+    }
+}
+
+static short
+timerfd_poll(struct lfd *f, short ev)
+{
+    return (ev & POLLIN) && timerfd_check(&timerfds[f->tfdidx], 0) ? POLLIN : 0;
+}
+
+static void
+timerfd_ref(struct lfd *f)
+{
+    timerfds[f->tfdidx].nref++;
+}
+
+static void
+timerfd_close(struct lfd *f)
+{
+    struct ltimerfd *t = &timerfds[f->tfdidx];
+    if (t->nref > 0 && --t->nref == 0)
+        t->used = 0;
+}
+
+static long
+do_timerfd_create(int clockid, int flags)
+{
+    enum { TFD_CLOEXEC = 02000000, TFD_NONBLOCK = 04000 };
+    if (clockid != 0 && clockid != 1)   /* CLOCK_REALTIME, CLOCK_MONOTONIC */
+        return -LERR_INVAL;
+    int ti = -1;
+    for (int i = 0; i < TIMERFD_MAX; i++)
+        if (!timerfds[i].used) {
+            ti = i;
+            break;
+        }
+    if (ti < 0)
+        return -LERR_NOMEM;
+    int fd = fd_alloc();
+    if (fd < 0)
+        return -LERR_NOMEM;
+    memset(&timerfds[ti], 0, sizeof timerfds[ti]);
+    timerfds[ti].used = 1;
+    timerfds[ti].nref = 1;
+    timerfds[ti].clockid = clockid;
+    memset(&fds[fd], 0, sizeof fds[fd]);
+    fds[fd].used = 1;
+    fd_set_kind(&fds[fd], FD_TIMERFD);
+    fds[fd].tfdidx = ti;
+    fds[fd].oflags = O_RDONLY | ((flags & TFD_NONBLOCK) ? O_NONBLOCK : 0);
+    if (flags & TFD_CLOEXEC)
+        fds[fd].cloexec = 1;
+    return fd;
+}
+
+static void
+timerfd_fill_old(struct ltimerfd *t, int64_t out[4])
+{
+    uint64_t rem = 0;
+    if (t->next_ns) {
+        uint64_t now = guest_mono_ns();
+        rem = t->next_ns > now ? t->next_ns - now : 1;
+    }
+    out[0] = (int64_t)(t->interval_ns / 1000000000ULL);
+    out[1] = (int64_t)(t->interval_ns % 1000000000ULL);
+    out[2] = (int64_t)(rem / 1000000000ULL);
+    out[3] = (int64_t)(rem % 1000000000ULL);
+}
+
+static long
+do_timerfd_settime(long fd, int flags, uint64_t unew, uint64_t uold)
+{
+    struct lfd *f = fd_get(fd);
+    if (!f)
+        return -LERR_BADF;
+    if (f->kind != FD_TIMERFD)
+        return -LERR_INVAL;
+    int64_t nv[4];                      /* it_interval.{sec,nsec}, it_value.{sec,nsec} */
+    if (copy_from_user(nv, unew, sizeof nv) < 0)
+        return -LERR_FAULT;
+    if (nv[0] < 0 || nv[1] < 0 || nv[1] >= 1000000000LL ||
+        nv[2] < 0 || nv[3] < 0 || nv[3] >= 1000000000LL)
+        return -LERR_INVAL;
+    struct ltimerfd *t = &timerfds[f->tfdidx];
+    if (uold) {
+        int64_t ov[4];
+        timerfd_fill_old(t, ov);
+        if (copy_to_user(uold, ov, sizeof ov) < 0)
+            return -LERR_FAULT;
+    }
+    uint64_t val_ns = (uint64_t)nv[2] * 1000000000ULL + (uint64_t)nv[3];
+    t->interval_ns = (uint64_t)nv[0] * 1000000000ULL + (uint64_t)nv[1];
+    if (val_ns == 0) {
+        t->next_ns = 0;
+    } else if (flags & 1) {             /* TFD_TIMER_ABSTIME */
+        if (t->clockid == 0) {          /* REALTIME -> monotonic */
+            uint64_t epoch_ns = guest_epoch() * 1000000000ULL;
+            t->next_ns = val_ns > epoch_ns ? val_ns - epoch_ns : 1;
+        } else {
+            t->next_ns = val_ns;
+        }
+    } else {
+        t->next_ns = guest_mono_ns() + val_ns;
+    }
+    return 0;
+}
+
+static long
+do_timerfd_gettime(long fd, uint64_t ucur)
+{
+    struct lfd *f = fd_get(fd);
+    if (!f)
+        return -LERR_BADF;
+    if (f->kind != FD_TIMERFD)
+        return -LERR_INVAL;
+    int64_t ov[4];
+    timerfd_fill_old(&timerfds[f->tfdidx], ov);
+    if (copy_to_user(ucur, ov, sizeof ov) < 0)
+        return -LERR_FAULT;
+    return 0;
+}
+
 /* Allocate an eventfd with an initial counter value. flags take EFD_SEMAPHORE,
  * EFD_NONBLOCK and EFD_CLOEXEC. */
 static long
@@ -5144,6 +5453,9 @@ static const struct fd_ops epoll_ops = {
 static const struct fd_ops eventfd_ops = {
     "eventfd", eventfd_read, eventfd_write, eventfd_poll, eventfd_ref, eventfd_close,
 };
+static const struct fd_ops timerfd_ops = {
+    "timerfd", timerfd_read, wr_ebadf, timerfd_poll, timerfd_ref, timerfd_close,
+};
 static long
 proc_fd_read(struct lfd *f, void *buf, unsigned long count)
 {
@@ -5193,6 +5505,7 @@ fd_set_kind(struct lfd *f, enum fd_kind k)
     case FD_DEV:     f->ops = &dev_ops;     break;
     case FD_EPOLL:   f->ops = &epoll_ops;   break;
     case FD_EVENTFD: f->ops = &eventfd_ops; break;
+    case FD_TIMERFD: f->ops = &timerfd_ops; break;
     case FD_SOCK:    f->ops = &sock_ops;    break;
     case FD_PROC:    f->ops = &proc_ops;    break;
     default:         f->ops = NULL;         break;
@@ -8183,6 +8496,70 @@ do_wait4(long pid, uint64_t ustatus, int options)
     }
 }
 
+/* waitid(idtype, id, infop, options): P_ALL(0), P_PID(1), P_PGID(2). */
+static long
+do_waitid(int idtype, long id, uint64_t uinfo, int options)
+{
+    struct lshared *mysh = lproc_cur->sh;
+    enum { P_ALL = 0, P_PID = 1, P_PGID = 2 };
+    enum { LINUX_WEXITED = 4, LINUX_WNOWAIT = 0x01000000 };
+
+    if (idtype < P_ALL || idtype > P_PGID || !(options & LINUX_WEXITED))
+        return -LERR_INVAL;
+    id = (long)(int)id;
+
+    for (;;) {
+        int haskid = 0;
+        reap_zombie_threads();
+        for (int i = 0; i < LINUX_NPROC; i++) {
+            struct lshared *c = &shareds[i];
+            if (!c->used || c->parent != mysh->pid)
+                continue;
+            if (idtype == P_PID && c->pid != id)
+                continue;
+            if (idtype == P_PGID && c->pgid != id)
+                continue;
+            haskid = 1;
+            if (c->exited && c->refs == 0) {
+                uint8_t si[128];
+                memset(si, 0, sizeof si);
+                /* Linux siginfo_t: si_signo(0), si_errno(4), si_code(8),
+                 * _sigchld: si_pid(16), si_uid(20), si_status(24). */
+                int32_t *s32 = (int32_t *)si;
+                s32[0] = 17;                                    /* SIGCHLD */
+                s32[2] = c->exit_sig ? 2 : 1;                   /* CLD_KILLED : CLD_EXITED */
+                s32[4] = c->pid;
+                s32[5] = (int32_t)c->uid;
+                s32[6] = c->exit_sig ? c->exit_sig : (c->exit_status & 0xff);
+                int bad = uinfo && copy_to_user(uinfo, si, sizeof si) < 0;
+                if (!(options & LINUX_WNOWAIT)) {
+                    task_reap(c->main_task);
+                    if (c->vmspace && !c->vm_borrowed)
+                        vmspace_destroy(c->vmspace);
+                    sh_free_meta(c);
+                    c->used = 0;
+                }
+                return bad ? -LERR_FAULT : 0;
+            }
+        }
+        if (!haskid)
+            return -LERR_CHILD;
+        if (options & LINUX_WNOHANG) {
+            if (uinfo) {
+                uint8_t zero[128];
+                memset(zero, 0, sizeof zero);
+                if (copy_to_user(uinfo, zero, sizeof zero) < 0)
+                    return -LERR_FAULT;
+            }
+            return 0;
+        }
+        lx_block();
+        signal_killpoint();
+        if (signal_deliverable())
+            return -LERR_RESTARTSYS;
+    }
+}
+
 /* exit a thread, or the whole process when group is set. The last thread to
  * leave frees the address space and files and leaves the shared block as a
  * zombie carrying the exit status for the parent's wait4. */
@@ -8983,8 +9360,26 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         if (a4 != -1 && a4 != 0)
             return -LERR_INVAL;
         return do_mprotect((uint64_t)a1, (uint64_t)a2, (uint64_t)a3);
-    case SYS_madvise:
+    case SYS_madvise: {
+        uint64_t addr = (uint64_t)a1, len = (uint64_t)a2;
+        if (addr & (PAGE_SIZE - 1))
+            return -LERR_INVAL;
+        if (len == 0)
+            return 0;
+        if (a3 == MADV_DONTNEED) {
+            if (len > VM_USER_HI || addr > VM_USER_HI - len)
+                return -LERR_NOMEM;
+            uint64_t hi = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+            if (addr < VM_USER_LO)
+                addr = VM_USER_LO;
+            for (uint64_t va = addr; va < hi; va += PAGE_SIZE) {
+                if (vr_prot(ranges, va) >= 0 &&
+                    vr_tag_at(ranges, va) != VR_SHARED)
+                    vmspace_unmap(cur_vmspace, va);
+            }
+        }
         return 0;
+    }
     case SYS_pkey_alloc:
         return -LERR_NOSYS;             /* no PKU; callers fall back to mprotect */
     case SYS_io_uring_setup:
@@ -8995,6 +9390,14 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return do_eventfd((unsigned)a1, 0);
     case SYS_eventfd2:
         return do_eventfd((unsigned)a1, (int)a2);
+    case SYS_flock:
+        return do_flock(a1, (int)a2);
+    case SYS_timerfd_create:
+        return do_timerfd_create((int)a1, (int)a2);
+    case SYS_timerfd_settime:
+        return do_timerfd_settime(a1, (int)a2, (uint64_t)a3, (uint64_t)a4);
+    case SYS_timerfd_gettime:
+        return do_timerfd_gettime(a1, (uint64_t)a2);
     case SYS_capget:
         return do_capget((uint64_t)a2);
     case SYS_clock_getres:
@@ -9113,6 +9516,14 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         }
         return (long)len;
     }
+    case SYS_getrlimit:
+        return a2 ? ({ uint64_t r[2] = { a1 == 7 ? LINUX_NFD : ~0ULL,
+                                         a1 == 7 ? LINUX_NFD : ~0ULL };
+                       copy_to_user((uint64_t)a2, r, sizeof r) < 0
+                           ? -LERR_FAULT : 0; })
+                  : -LERR_FAULT;
+    case SYS_setrlimit:
+        return 0;
     case SYS_prlimit64: {
         /* prlimit64(pid, resource, new, old): report the descriptor cap
          * truthfully for RLIMIT_NOFILE(7) so a caller sizes fd arrays and
@@ -9181,6 +9592,8 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
     }
     case SYS_read:
         return do_read(a1, (uint64_t)a2, (unsigned long)a3);
+    case SYS_readv:
+        return do_readv(a1, (uint64_t)a2, a3);
     case SYS_pread64:
         return do_pread(a1, (uint64_t)a2, (unsigned long)a3, (uint64_t)a4);
     case SYS_pwrite64:
@@ -9305,8 +9718,78 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
          * the file without its attributes instead of failing. Quiet, like the
          * other feature probes below. */
         return -LERR_NOTSUP;
+    case SYS_fsync:
+    case SYS_fdatasync: {
+        struct lfd *f = fd_get(a1);
+        if (!f)
+            return -LERR_BADF;
+        if (f->kind == FD_PIPE || f->kind == FD_SOCK ||
+            f->kind == FD_EVENTFD || f->kind == FD_EPOLL ||
+            f->kind == FD_TIMERFD)
+            return -LERR_INVAL;
+        return 0;                       /* 9P writes are synchronous; ramfs is in RAM */
+    }
+    case SYS_times: {
+        /* 100 Hz USER_HZ ticks since boot. */
+        int64_t ticks = (int64_t)(guest_mono_ns() / 10000000ULL);
+        if (a1) {
+            int64_t tms[4] = { ticks, 0, 0, 0 };
+            if (copy_to_user((uint64_t)a1, tms, sizeof tms) < 0)
+                return -LERR_FAULT;
+        }
+        return ticks;
+    }
     case SYS_statfs:
-    case SYS_fstatfs:
+    case SYS_fstatfs: {
+        int64_t ftype = 0x01021994;     /* TMPFS_MAGIC */
+        if (nr == SYS_statfs) {
+            char pb[UPATH_MAX], key[RAMFS_NAME];
+            long e;
+            const char *up = user_path((uint64_t)a1, pb, &e);
+            if (!up)
+                return e;
+            resolve_path(up, key, sizeof key);
+            if (strcmp(key, "proc") == 0 || strncmp(key, "proc/", 5) == 0)
+                ftype = 0x9fa0;         /* PROC_SUPER_MAGIC */
+            else if (ramfs_find(key) < 0)
+                ftype = 0x01021997;     /* V9FS_MAGIC */
+        } else {
+            struct lfd *f = fd_get(a1);
+            if (!f)
+                return -LERR_BADF;
+            if (f->kind == FD_PROC)
+                ftype = 0x9fa0;
+            else if (f->kind == FD_9P)
+                ftype = 0x01021997;
+        }
+        struct {
+            int64_t  f_type;
+            int64_t  f_bsize;
+            uint64_t f_blocks;
+            uint64_t f_bfree;
+            uint64_t f_bavail;
+            uint64_t f_files;
+            uint64_t f_ffree;
+            int32_t  f_fsid[2];
+            int64_t  f_namelen;
+            int64_t  f_frsize;
+            int64_t  f_flags;
+            int64_t  f_spare[4];
+        } st;
+        memset(&st, 0, sizeof st);
+        st.f_type = ftype;
+        st.f_bsize = VM_PAGE;
+        st.f_blocks = VM_RAM_SIZE / VM_PAGE;
+        st.f_bfree = phys_free_pages();
+        st.f_bavail = st.f_bfree;
+        st.f_files = RAMFS_MAX;
+        st.f_ffree = RAMFS_MAX;
+        st.f_namelen = 255;
+        st.f_frsize = VM_PAGE;
+        if (copy_to_user((uint64_t)a2, &st, sizeof st) < 0)
+            return -LERR_FAULT;
+        return 0;
+    }
     case SYS_mincore:
         /* Nothing to describe (no real filesystem; no page residency to report).
          * Report ENOSYS quietly: callers such as libselinux probing a filesystem
@@ -9958,6 +10441,8 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return do_clone3((uint64_t)a1, (uint64_t)a2);
     case SYS_wait4:
         return do_wait4(a1, (uint64_t)a2, (int)a3);
+    case SYS_waitid:
+        return do_waitid((int)a1, a2, (uint64_t)a3, (int)a4);
     case SYS_futex:
         return do_futex((uint64_t)a1, (int)a2, (int)a3);
     case SYS_sched_yield:

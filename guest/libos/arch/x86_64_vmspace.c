@@ -61,7 +61,7 @@ phys_alloc(void)
 void
 phys_free(uint64_t frame)
 {
-    if (frame == 0)
+    if (frame == 0 || phys_unref(frame))
         return;
     *(uint64_t *)phys_to_virt(frame) = free_head;
     free_head = frame;
@@ -523,8 +523,9 @@ vmspace_destroy(vmspace_t as)
 }
 
 struct clone_ctx {
-    vmspace_t dst;
-    int       failed;
+    vmspace_t       dst;
+    struct vranges *src_ranges;
+    int             failed;
 };
 
 static void
@@ -534,6 +535,13 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
 
     if (c->failed)
         return;
+    if (c->src_ranges && vr_tag_at(c->src_ranges, va) == VR_SHARED) {
+        uint64_t f = pte_frame(*e);
+        if (phys_ref(f) != 0 ||
+            map_flags(c->dst, va, f, *e & (0xFFFULL | VM_NX)) != 0)
+            c->failed = 1;
+        return;
+    }
     uint64_t nf = phys_alloc();
     if (!nf) {
         c->failed = 1;
@@ -547,7 +555,7 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
 vmspace_t
 vmspace_clone(vmspace_t src)
 {
-    struct clone_ctx c = { vmspace_new(), 0 };
+    struct clone_ctx c = { vmspace_new(), vmspace_ranges(src), 0 };
 
     if (!c.dst)
         return 0;

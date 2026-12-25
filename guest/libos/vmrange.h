@@ -17,7 +17,7 @@
 #define PROT_WRITE  2
 #define PROT_EXEC   4
 
-enum vr_tag { VR_MMAP, VR_IMAGE, VR_HEAP, VR_STACK, VR_SIGPAGE };
+enum vr_tag { VR_MMAP, VR_IMAGE, VR_HEAP, VR_STACK, VR_SIGPAGE, VR_SHARED };
 
 struct vrange {
     uint64_t lo, hi;            /* page aligned, [lo, hi) */
@@ -42,6 +42,12 @@ void vr_unlock(struct vranges *t);
 /* Protection at va, or -1 if unmapped. No lock taken: the caller holds the
  * table's lock or the giant lock. */
 int vr_prot(const struct vranges *t, uint64_t va);
+int vr_tag_at(const struct vranges *t, uint64_t va);
+
+/* Reference counting for physical frames shared across address spaces
+ * (MAP_SHARED). Unshared frames are not in the table (implicit ref 1). */
+int phys_ref(uint64_t frame);
+int phys_unref(uint64_t frame);
 
 /* Bytes from va on, up to n, that all allow prot. */
 uint64_t vr_span(const struct vranges *t, uint64_t va, uint64_t n, int prot);

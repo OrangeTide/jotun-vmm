@@ -270,7 +270,7 @@ phys_alloc(void)
 void
 phys_free(uint64_t frame)
 {
-    if (frame == 0)
+    if (frame == 0 || phys_unref(frame))
         return;
     uint8_t *v = phys_to_virt(frame);
     /* A frame returned here through the physmap may have been a process page: its
@@ -1116,9 +1116,10 @@ vmspace_destroy(vmspace_t as)
 }
 
 struct clone_ctx {
-    vmspace_t dst;
-    int       src_active;       /* the source space is the running one (fork) */
-    int       failed;
+    vmspace_t       dst;
+    struct vranges *src_ranges;
+    int             src_active; /* the source space is the running one (fork) */
+    int             failed;
 };
 
 static void
@@ -1128,6 +1129,12 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
 
     if (c->failed)
         return;
+    if (c->src_ranges && vr_tag_at(c->src_ranges, va) == VR_SHARED) {
+        uint64_t f = pte_frame16(*e);
+        if (phys_ref(f) != 0 || map_attr(c->dst, va, f, *e & ~g_addr) != 0)
+            c->failed = 1;
+        return;
+    }
     uint64_t nf = phys_alloc();
     if (!nf) {
         c->failed = 1;
@@ -1166,7 +1173,7 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
 vmspace_t
 vmspace_clone(vmspace_t src)
 {
-    struct clone_ctx c = { vmspace_new(), 0, 0 };
+    struct clone_ctx c = { vmspace_new(), vmspace_ranges(src), 0, 0 };
 
     if (!c.dst)
         return 0;

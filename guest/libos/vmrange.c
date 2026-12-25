@@ -88,6 +88,114 @@ vr_prot(const struct vranges *t, uint64_t va)
     return i < t->n && t->r[i].lo <= va ? (int)t->r[i].prot : -1;
 }
 
+int
+vr_tag_at(const struct vranges *t, uint64_t va)
+{
+    int i = vr_index(t, va);
+    return i < t->n && t->r[i].lo <= va ? (int)t->r[i].tag : -1;
+}
+
+/* Shared-frame reference table: open-addressed hash table, allocated lazily
+ * on the first MAP_SHARED fork so unshared workloads pay zero memory and a
+ * single zero-check in phys_free. */
+#define SHM_REF_CAP 4096
+struct shm_ref {
+    uint64_t frame;             /* 0 = empty, 1 = tombstone */
+    uint32_t refs;
+};
+static struct shm_ref *shm_refs;
+static int shm_refs_count;
+static volatile int shm_refs_lock;
+
+static void
+shm_lock(void)
+{
+    while (__atomic_exchange_n(&shm_refs_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&shm_refs_lock, __ATOMIC_RELAXED))
+            arch_cpu_relax();
+}
+
+static void
+shm_unlock(void)
+{
+    __atomic_store_n(&shm_refs_lock, 0, __ATOMIC_RELEASE);
+}
+
+static uint32_t
+shm_hash(uint64_t f)
+{
+    f >>= 12;
+    f ^= f >> 17;
+    return (uint32_t)(f & (SHM_REF_CAP - 1));
+}
+
+int
+phys_ref(uint64_t frame)
+{
+    shm_lock();
+    if (!shm_refs) {
+        shm_refs = kmalloc(SHM_REF_CAP * sizeof *shm_refs);
+        if (!shm_refs) {
+            shm_unlock();
+            return -1;
+        }
+        memset(shm_refs, 0, SHM_REF_CAP * sizeof *shm_refs);
+    }
+    uint32_t h = shm_hash(frame);
+    int tomb = -1;
+    for (int i = 0; i < SHM_REF_CAP; i++) {
+        uint32_t idx = (h + (uint32_t)i) & (SHM_REF_CAP - 1);
+        uint64_t k = shm_refs[idx].frame;
+        if (k == frame) {
+            shm_refs[idx].refs++;
+            shm_unlock();
+            return 0;
+        }
+        if (k == 1 && tomb < 0)
+            tomb = (int)idx;
+        if (k == 0) {
+            uint32_t dst = tomb >= 0 ? (uint32_t)tomb : idx;
+            shm_refs[dst].frame = frame;
+            shm_refs[dst].refs = 2;
+            shm_refs_count++;
+            shm_unlock();
+            return 0;
+        }
+    }
+    shm_unlock();
+    return -1;
+}
+
+int
+phys_unref(uint64_t frame)
+{
+    if (!__atomic_load_n(&shm_refs_count, __ATOMIC_RELAXED))
+        return 0;
+    shm_lock();
+    if (!shm_refs || !shm_refs_count) {
+        shm_unlock();
+        return 0;
+    }
+    uint32_t h = shm_hash(frame);
+    for (int i = 0; i < SHM_REF_CAP; i++) {
+        uint32_t idx = (h + (uint32_t)i) & (SHM_REF_CAP - 1);
+        uint64_t k = shm_refs[idx].frame;
+        if (k == 0)
+            break;
+        if (k == frame) {
+            if (--shm_refs[idx].refs <= 1) {
+                shm_refs[idx].frame = 1;        /* tombstone */
+                shm_refs[idx].refs = 0;
+                shm_refs_count--;
+            }
+            shm_unlock();
+            return 1;                           /* still owned by another space */
+        }
+    }
+    shm_unlock();
+    return 0;
+}
+
 uint64_t
 vr_span(const struct vranges *t, uint64_t va, uint64_t n, int prot)
 {

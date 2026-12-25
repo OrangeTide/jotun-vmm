@@ -177,6 +177,17 @@
 #define SYS_epoll_create1   20
 #define SYS_epoll_ctl       21
 #define SYS_epoll_pwait     22
+#define SYS_readv           65
+#define SYS_fsync           82
+#define SYS_fdatasync       83
+#define SYS_flock           32
+#define SYS_timerfd_create  85
+#define SYS_timerfd_settime 86
+#define SYS_timerfd_gettime 87
+#define SYS_waitid          95
+#define SYS_times           153
+#define SYS_getrlimit       (-26)  /* AArch64 has prlimit64 (261), not this */
+#define SYS_setrlimit       (-27)  /* AArch64 has prlimit64 (261), not this */
 
 /* arch_prctl is x86-only; defined so the shared case body compiles. */
 #define ARCH_SET_FS 0x1002

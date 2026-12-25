@@ -174,6 +174,17 @@
 #define SYS_clone3          435
 #define SYS_close_range     436
 #define SYS_faccessat2      439
+#define SYS_readv           19
+#define SYS_flock           73
+#define SYS_fsync           74
+#define SYS_fdatasync       75
+#define SYS_getrlimit       97
+#define SYS_times           100
+#define SYS_setrlimit       160
+#define SYS_waitid          247
+#define SYS_timerfd_create  283
+#define SYS_timerfd_settime 286
+#define SYS_timerfd_gettime 287
 
 /* arch_prctl subfunction: set the FS base (TLS). */
 #define ARCH_SET_FS 0x1002
