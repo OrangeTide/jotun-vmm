@@ -175,9 +175,11 @@ Worked builds:
   kernel from source inside the sandbox, with a step-by-step macOS runbook. The
   `make linux-kernel-demo KSRC=<tree>` target runs the demo on Linux and macOS.
 
-Formats:
+Formats and tools:
 
 - [`doc/imageset-format.md`](doc/imageset-format.md) - the single-file image format.
+- [`doc/joci-design.md`](doc/joci-design.md) - `joci`, the importer that turns a
+  Docker or OCI image into a bundle the sandbox can boot (opt-in: `make joci`).
 
 ## Layout
 

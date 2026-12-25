@@ -22,6 +22,17 @@ jobs:
       # preinstalled on the runner image.
       - name: Build a multi-arch guest image
         run: make bundle
+      # The opt-in tools and build gates are off by default, so build them
+      # explicitly to keep them compiling. joci links libcurl and libzstd;
+      # the USB subsystem links libusb. Install their development packages.
+      - name: Install optional-component libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libzstd-dev libusb-1.0-0-dev
+      - name: Build the OCI importer (joci)
+        run: make joci
+      - name: Build the host and guest with USB enabled
+        run: make JOTUN_USB=1 all
 
   macos:
     runs-on: macos-14

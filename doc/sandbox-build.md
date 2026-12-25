@@ -318,6 +318,22 @@ Where that is not possible, run `jotun` under `sudo` instead. The sandbox target
 run `jotun` directly, so prefix the whole command, for example
 `sudo make linux-smoke`, or run the direct invocation above under `sudo`.
 
+## Optional components
+
+Two tools stay out of the default build so a plain `make` needs only a C
+compiler:
+
+- `make joci` builds the OCI image importer. It links `libcurl` (registry
+  transport over TLS) and `libzstd` (zstd layers), so install their development
+  packages first (`libcurl*-dev` and `libzstd-dev`; gzip layers decode through
+  the vendored miniz).
+- `make JOTUN_USB=1` compiles USB device takeover into `jotun` and the guest
+  kernel. It links `libusb-1.0`, so install its development package. Without the
+  flag the USB subsystem is left out.
+
+See `doc/imageset-format.md` for the image format `jbundle` and `joci` write, and
+`doc/joci-design.md` for how `joci` flattens a container image.
+
 ## Overridable knobs
 
 - `EXAMPLE_CC` selects the musl compiler (default `musl-gcc` on x86-64,
