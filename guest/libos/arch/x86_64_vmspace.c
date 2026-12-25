@@ -292,13 +292,42 @@ vmspace_set_ranges(vmspace_t as, struct vranges *t)
 void
 vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot)
 {
+    struct vranges *r = vmspace_ranges(as);
     for (uint64_t va = lo; va < hi; va += VM_PAGE) {
         uint64_t *e = walk_user(as, va, 0);
         if (!e || !(*e & VM_HELD))
             continue;
-        *e = pte_frame(*e) | user_flags(prot);
+        uint64_t f = pte_frame(*e);
+        uint64_t fl = user_flags(prot);
+        if ((prot & PROT_WRITE) && (!r || vr_tag_at(r, va) != VR_SHARED) &&
+            phys_refcount(f) > 1)
+            fl &= ~VM_W;
+        *e = f | fl;
         __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
     }
+}
+
+int
+vmspace_cow(vmspace_t as, uint64_t va, int prot)
+{
+    va &= ~(VM_PAGE - 1);
+    uint64_t *e = walk_user(as, va, 0);
+    if (!e || !(*e & VM_HELD) || (*e & VM_W))
+        return 0;
+    uint64_t old = pte_frame(*e);
+    if (phys_refcount(old) <= 1) {
+        *e = old | user_flags(prot);
+        __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+        return 1;
+    }
+    uint64_t nf = phys_alloc();
+    if (!nf)
+        return -1;
+    arch_user_copy_page(phys_to_virt(nf), va, phys_to_virt(old));
+    *e = nf | user_flags(prot);
+    __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+    phys_unref(old);
+    return 1;
 }
 
 uint64_t
@@ -535,20 +564,23 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
 
     if (c->failed)
         return;
+    uint64_t f = pte_frame(*e);
+    uint64_t fl = *e & (0xFFFULL | VM_NX);
     if (c->src_ranges && vr_tag_at(c->src_ranges, va) == VR_SHARED) {
-        uint64_t f = pte_frame(*e);
-        if (phys_ref(f) != 0 ||
-            map_flags(c->dst, va, f, *e & (0xFFFULL | VM_NX)) != 0)
+        if (phys_ref(f) != 0 || map_flags(c->dst, va, f, fl) != 0)
             c->failed = 1;
         return;
     }
-    uint64_t nf = phys_alloc();
-    if (!nf) {
+    if (phys_ref(f) != 0) {
         c->failed = 1;
         return;
     }
-    arch_user_copy_page(phys_to_virt(nf), va, phys_to_virt(pte_frame(*e)));
-    if (map_flags(c->dst, va, nf, *e & (0xFFFULL | VM_NX)) != 0)
+    uint64_t ro = fl & ~VM_W;
+    if (ro != fl) {
+        *e = f | ro;
+        __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+    }
+    if (map_flags(c->dst, va, f, ro) != 0)
         c->failed = 1;
 }
 
@@ -559,13 +591,17 @@ vmspace_clone(vmspace_t src)
 
     if (!c.dst)
         return 0;
-    user_walk(src, clone_one, &c);
     struct vranges *t = vmspace_ranges(src);
+    if (t)
+        vr_lock(t);
+    user_walk(src, clone_one, &c);
     if (t && !c.failed) {
-        t = vr_clone(t);
-        vmspace_set_ranges(c.dst, t);
-        c.failed = !t;
+        struct vranges *nt = vr_clone(t);
+        vmspace_set_ranges(c.dst, nt);
+        c.failed = !nt;
     }
+    if (t)
+        vr_unlock(t);
     if (c.failed) {
         vmspace_destroy(c.dst);
         return 0;

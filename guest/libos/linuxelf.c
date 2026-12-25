@@ -1445,6 +1445,151 @@ mmap_fill(long fd, uint64_t va, uint64_t off, uint64_t len)
     return rc;
 }
 
+#define GFID_MAX 1024                   /* concurrent 9P-backed opens; the host
+                                         * server (P9_MAXFID) must cover this
+                                         * plus the interp and scratch fids */
+static uint8_t gfidref[GFID_MAX];
+
+/* Active file-backed MAP_SHARED mappings: used to share live physical frames
+ * across processes mapping the same ramfs/memfd file and to flush dirty pages
+ * back to ramfs or writable 9P files on msync, munmap, and exit. */
+#define SHMAP_MAX 64
+struct shared_map {
+    int       used;
+    vmspace_t as;
+    uint64_t  va, len;                  /* page-aligned [va, va + len) */
+    uint64_t  off;                      /* file offset */
+    int       kind;                     /* FD_RAM or FD_9P */
+    int       ridx;                     /* ramfs index when FD_RAM */
+    uint32_t  p9fid;                    /* refcounted 9P fid when FD_9P */
+    uint64_t  file_len;                 /* bytes of file covered */
+};
+static struct shared_map shmaps[SHMAP_MAX];
+
+static void
+shmap_flush_one(struct shared_map *m, uint64_t lo, uint64_t hi)
+{
+    if (lo < m->va) lo = m->va;
+    if (hi > m->va + m->len) hi = m->va + m->len;
+    if (lo >= hi)
+        return;
+    if (m->kind == FD_RAM) {
+        struct ramfile *rf = &ramfs[m->ridx];
+        if (!rf->used || !rf->data)
+            return;
+        for (uint64_t p = lo; p < hi; p += PAGE_SIZE) {
+            uint64_t foff = m->off + (p - m->va);
+            if (foff >= rf->len)
+                break;
+            uint64_t frame = vmspace_lookup(m->as, p);
+            if (!frame)
+                continue;
+            uint64_t n = rf->len - foff;
+            if (n > PAGE_SIZE) n = PAGE_SIZE;
+            if (m->as == cur_vmspace)
+                (void)copy_from_user(rf->data + foff, p, (size_t)n);
+            else
+                memcpy(rf->data + foff, phys_to_virt(frame), (size_t)n);
+        }
+        rf->mtime = fs_stamp();
+    } else if (m->kind == FD_9P && m->p9fid) {
+        uint8_t kbuf[4096];
+        for (uint64_t p = lo; p < hi; p += PAGE_SIZE) {
+            uint64_t foff = m->off + (p - m->va);
+            if (foff >= m->file_len)
+                break;
+            uint64_t frame = vmspace_lookup(m->as, p);
+            if (!frame)
+                continue;
+            uint64_t rem = m->file_len - foff;
+            if (rem > PAGE_SIZE) rem = PAGE_SIZE;
+            for (uint64_t d = 0; d < rem; d += sizeof kbuf) {
+                uint64_t chunk = rem - d < sizeof kbuf ? rem - d : sizeof kbuf;
+                if (m->as == cur_vmspace) {
+                    if (copy_from_user(kbuf, p + d, (size_t)chunk) < 0)
+                        break;
+                } else {
+                    memcpy(kbuf, (uint8_t *)phys_to_virt(frame) + d, (size_t)chunk);
+                }
+                p9_pin(m->p9fid);
+                (void)p9_write(m->p9fid, foff + d, (const char *)kbuf, (uint32_t)chunk);
+                p9_unpin(m->p9fid);
+            }
+        }
+    }
+}
+
+static void
+shmap_release(struct shared_map *m)
+{
+    if (!m->used)
+        return;
+    if (m->kind == FD_RAM) {
+        struct ramfile *rf = &ramfs[m->ridx];
+        if (rf->nref > 0)
+            rf->nref--;
+        if (rf->nref == 0 && rf->unlinked) {
+            if (rf->data) kfree(rf->data);
+            rf->data = NULL;
+            rf->used = 0;
+        }
+    } else if (m->kind == FD_9P && m->p9fid) {
+        uint32_t slot = m->p9fid - LINUX_FID_BASE;
+        if (slot < GFID_MAX && gfidref[slot] > 0 && --gfidref[slot] == 0) {
+            p9_clunk(m->p9fid);
+        }
+    }
+    m->used = 0;
+}
+
+static void
+shmap_flush_range(vmspace_t as, uint64_t lo, uint64_t hi)
+{
+    for (int i = 0; i < SHMAP_MAX; i++)
+        if (shmaps[i].used && shmaps[i].as == as)
+            shmap_flush_one(&shmaps[i], lo, hi);
+}
+
+static void
+shmap_drop_range(vmspace_t as, uint64_t lo, uint64_t hi)
+{
+    for (int i = 0; i < SHMAP_MAX; i++) {
+        struct shared_map *m = &shmaps[i];
+        if (!m->used || m->as != as)
+            continue;
+        if (lo <= m->va && hi >= m->va + m->len) {
+            shmap_flush_one(m, m->va, m->va + m->len);
+            shmap_release(m);
+        }
+    }
+}
+
+static void
+shmap_drop_as(vmspace_t as)
+{
+    for (int i = 0; i < SHMAP_MAX; i++) {
+        struct shared_map *m = &shmaps[i];
+        if (m->used && m->as == as) {
+            shmap_flush_one(m, m->va, m->va + m->len);
+            shmap_release(m);
+        }
+    }
+}
+
+static long
+do_msync(uint64_t addr, uint64_t len, int flags)
+{
+    if ((addr & (PAGE_SIZE - 1)) || (flags & ~7))
+        return -LERR_INVAL;
+    if (len == 0)
+        return 0;
+    if (len > VM_USER_HI || addr > VM_USER_HI - len)
+        return -LERR_NOMEM;
+    uint64_t hi = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    shmap_flush_range(cur_vmspace, addr, hi);
+    return 0;
+}
+
 /* munmap(addr, len): works on any part of the user window. */
 static long
 do_munmap(uint64_t addr, uint64_t len)
@@ -1455,6 +1600,8 @@ do_munmap(uint64_t addr, uint64_t len)
     uint64_t hi = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     if (addr < VM_USER_LO)
         addr = VM_USER_LO;              /* nothing of the process is below */
+    if (addr < hi)
+        shmap_drop_range(cur_vmspace, addr, hi);
     return addr < hi && unmap_user(addr, hi) != 0 ? -LERR_NOMEM : 0;
 }
 
@@ -1519,11 +1666,11 @@ do_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags,
             return MMAP_FAILED;
     }
 
-    int shared = !file && (flags & MAP_SHARED);
+    int shared = (flags & MAP_SHARED) != 0;
     if (map_user(va, va + n, file ? PROT_READ | PROT_WRITE : want,
                  shared ? VR_SHARED : VR_MMAP) != 0)
         return MMAP_FAILED;
-    if (shared) {
+    if (!file && shared) {
         /* Back every page of a shared anonymous mapping up front so a fork
          * before either side touches the page still shares the same frame. */
         for (uint64_t p = va; p < va + n; p += PAGE_SIZE) {
@@ -1537,12 +1684,93 @@ do_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags,
         }
     }
     if (file) {
-        long r = mmap_fill(fd, va, off, len);
-        if (r == 0 && protect_user(va, va + n, want) != 0)
-            r = MMAP_FAILED;
-        if (r < 0) {
-            (void)unmap_user(va, va + n);
-            return r;
+        struct lfd *lf = fd_get(fd);
+        if (shared && lf && lf->kind == FD_RAM) {
+            struct ramfile *rf = &ramfs[lf->ridx];
+            for (uint64_t p = va; p < va + n; p += PAGE_SIZE) {
+                uint64_t foff = off + (p - va);
+                uint64_t existing = 0;
+                for (int i = 0; i < SHMAP_MAX; i++) {
+                    struct shared_map *m = &shmaps[i];
+                    if (m->used && m->kind == FD_RAM && m->ridx == lf->ridx &&
+                        foff >= m->off && foff < m->off + m->len) {
+                        uint64_t mva = m->va + (foff - m->off);
+                        uint64_t fr = vmspace_lookup(m->as, mva);
+                        if (fr) {
+                            existing = fr;
+                            break;
+                        }
+                    }
+                }
+                if (existing) {
+                    if (phys_ref(existing) != 0 ||
+                        vmspace_map(cur_vmspace, p, existing, want) != 0) {
+                        (void)unmap_user(va, va + n);
+                        return MMAP_FAILED;
+                    }
+                } else {
+                    uint64_t nf = phys_alloc();
+                    if (!nf || vmspace_map(cur_vmspace, p, nf,
+                                           PROT_READ | PROT_WRITE) != 0) {
+                        if (nf) phys_free(nf);
+                        (void)unmap_user(va, va + n);
+                        return MMAP_FAILED;
+                    }
+                    if (rf->data && foff < rf->len) {
+                        uint64_t avail = rf->len - foff;
+                        uint64_t cp = avail < PAGE_SIZE ? avail : PAGE_SIZE;
+                        if (copy_to_user(p, rf->data + foff, (size_t)cp) < 0) {
+                            (void)unmap_user(va, va + n);
+                            return -LERR_FAULT;
+                        }
+                    }
+                    if (want != (PROT_READ | PROT_WRITE))
+                        vmspace_protect(cur_vmspace, p, p + PAGE_SIZE, want);
+                }
+            }
+            for (int i = 0; i < SHMAP_MAX; i++) {
+                if (!shmaps[i].used) {
+                    shmaps[i].used = 1;
+                    shmaps[i].as = cur_vmspace;
+                    shmaps[i].va = va;
+                    shmaps[i].len = n;
+                    shmaps[i].off = off;
+                    shmaps[i].kind = FD_RAM;
+                    shmaps[i].ridx = lf->ridx;
+                    shmaps[i].p9fid = 0;
+                    shmaps[i].file_len = rf->len;
+                    rf->nref++;
+                    break;
+                }
+            }
+        } else {
+            long r = mmap_fill(fd, va, off, len);
+            if (r == 0 && protect_user(va, va + n, want) != 0)
+                r = MMAP_FAILED;
+            if (r < 0) {
+                (void)unmap_user(va, va + n);
+                return r;
+            }
+            if (shared && (want & PROT_WRITE) && lf && lf->kind == FD_9P &&
+                lf->p9fid && (lf->oflags & 3) != O_RDONLY) {
+                uint32_t slot = lf->p9fid - LINUX_FID_BASE;
+                for (int i = 0; i < SHMAP_MAX; i++) {
+                    if (!shmaps[i].used) {
+                        shmaps[i].used = 1;
+                        shmaps[i].as = cur_vmspace;
+                        shmaps[i].va = va;
+                        shmaps[i].len = n;
+                        shmaps[i].off = off;
+                        shmaps[i].kind = FD_9P;
+                        shmaps[i].ridx = -1;
+                        shmaps[i].p9fid = lf->p9fid;
+                        shmaps[i].file_len = lf->size;
+                        if (slot < GFID_MAX)
+                            gfidref[slot]++;
+                        break;
+                    }
+                }
+            }
         }
     }
     return (long)va;
@@ -1567,13 +1795,7 @@ fd_alloc(void)
 }
 
 /* Open bundle files draw a 9P fid from a single global pool, refcounted in
- * gfidref so dup and fork can share one fid (one server-side file, hence one
- * shared read offset, as fork semantics want) and it is clunked only when the
- * last fd across all processes closes. Index into gfidref is (fid - FID_BASE). */
-#define GFID_MAX 1024                   /* concurrent 9P-backed opens; the host
-                                         * server (P9_MAXFID) must cover this
-                                         * plus the interp and scratch fids */
-static uint8_t gfidref[GFID_MAX];
+ * gfidref (declared above) so dup and fork can share one fid. */
 
 /* A free pool fid, reserved (count 1) for the caller, or 0 if the pool is
  * exhausted. The reservation is the caller's first reference: a successful
@@ -9208,6 +9430,7 @@ do_fork(void)
     if (tid < 0) {
         sh_free_meta(csh);
         release_fds(csh);
+        shmap_drop_as(csh->vmspace);
         vmspace_destroy(csh->vmspace);
         kfree(child->kstack);
         child->used = 0;
@@ -9457,8 +9680,10 @@ do_wait4(long pid, uint64_t ustatus, int options)
                 /* Destroy the child's own space, never a borrowed one (a
                  * posix_spawn child that died before exec still points at the
                  * parent's space). */
-                if (c->vmspace && !c->vm_borrowed)
+                if (c->vmspace && !c->vm_borrowed) {
+                    shmap_drop_as(c->vmspace);
                     vmspace_destroy(c->vmspace);
+                }
                 sh_free_meta(c);
                 c->used = 0;
                 return bad ? -LERR_FAULT : rpid;    /* reaped either way */
@@ -9513,8 +9738,10 @@ do_waitid(int idtype, long id, uint64_t uinfo, int options)
                 int bad = uinfo && copy_to_user(uinfo, si, sizeof si) < 0;
                 if (!(options & LINUX_WNOWAIT)) {
                     task_reap(c->main_task);
-                    if (c->vmspace && !c->vm_borrowed)
+                    if (c->vmspace && !c->vm_borrowed) {
+                        shmap_drop_as(c->vmspace);
                         vmspace_destroy(c->vmspace);
+                    }
                     sh_free_meta(c);
                     c->used = 0;
                 }
@@ -9624,6 +9851,7 @@ do_exit(long code, int group)
      * zombie-thread drainer, which another thread reaps. */
     if (n_zombie_thr < LINUX_NPROC)
         zombie_thr[n_zombie_thr++] = t;
+    shmap_flush_range(cur_vmspace, VM_USER_LO, VM_USER_HI);
     to_kernel_as();
     giant_unlock();                     /* task_exits never returns to the dispatcher */
     task_exits(NULL);
@@ -10394,6 +10622,48 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
                        a5, tf_arg6(&lproc_cur->tf));
     case SYS_munmap:
         return do_munmap((uint64_t)a1, (uint64_t)a2);
+    case SYS_msync:
+        return do_msync((uint64_t)a1, (uint64_t)a2, (int)a3);
+    case SYS_memfd_create: {
+        unsigned int mflags = (unsigned int)a2;
+        if (mflags & ~3U)               /* MFD_CLOEXEC(1) | MFD_ALLOW_SEALING(2) */
+            return -LERR_INVAL;
+        char nbuf[64];
+        long e = 0;
+        const char *up = user_path((uint64_t)a1, nbuf, &e);
+        if (!up)
+            return e;
+        int ri = -1;
+        for (int i = 0; i < RAMFS_MAX; i++)
+            if (!ramfs[i].used) { ri = i; break; }
+        if (ri < 0)
+            return -LERR_NOMEM;
+        int fd = fd_alloc();
+        if (fd < 0)
+            return -LERR_NOMEM;
+        struct ofile *of = ofile_alloc();
+        if (!of)
+            return -LERR_NOMEM;
+        struct ramfile *rf = &ramfs[ri];
+        memset(rf, 0, sizeof *rf);
+        rf->used = 1;
+        rf->unlinked = 1;
+        rf->nref = 1;
+        rf->mode = 0600;
+        rf->uid = lproc_cur->sh->euid;
+        rf->gid = lproc_cur->sh->egid;
+        rf->mtime = fs_stamp();
+        snprintf(rf->name, sizeof rf->name, "memfd:%s", up[0] ? up : "anon");
+        struct lfd *f = &fds[fd];
+        memset(f, 0, sizeof *f);
+        f->used = 1;
+        fd_set_kind(f, FD_RAM);
+        f->ridx = ri;
+        f->of = of;
+        f->oflags = O_RDWR;
+        f->cloexec = (mflags & 1U) ? 1 : 0;
+        return fd;
+    }
     case SYS_time: {
         int64_t t = (int64_t)guest_now_sec();
         if (a1) {
@@ -12071,8 +12341,10 @@ do_execve(const char *path, uint64_t uargv, uint64_t uenvp)
         lproc_cur->sh->vforking = 0;
         task_wake(lproc_cur->sh->vfork_waiter);
     }
-    if (!borrowed)
+    if (!borrowed) {
+        shmap_drop_as(old);
         vmspace_destroy(old);           /* release the replaced image's frames */
+    }
     if (!rsp) {                         /* too late to return an error */
         lproc_cur->sh->exit_sig = SIGKILL;
         do_exit(0, 1);

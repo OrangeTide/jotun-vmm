@@ -89,6 +89,7 @@ void vmspace_set_ranges(vmspace_t as, struct vranges *t);
 /* Give the pages already present in [lo, hi) of the running space this PROT_*
  * set, on every cpu. The caller has changed the range table first. */
 void vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot);
+int vmspace_cow(vmspace_t as, uint64_t va, int prot);
 
 /* Make a page vm_fault just mapped visible to the faulting cpu. */
 void vmspace_fault_tlb(uint64_t va);

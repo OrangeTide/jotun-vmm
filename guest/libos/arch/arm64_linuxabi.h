@@ -135,7 +135,9 @@
 #define SYS_execve          221
 #define SYS_mmap            222
 #define SYS_mprotect        226
+#define SYS_msync           227
 #define SYS_madvise         233
+#define SYS_memfd_create    279
 #define SYS_wait4           260
 #define SYS_prlimit64       261
 #define SYS_getrandom       278

@@ -45,9 +45,10 @@ int vr_prot(const struct vranges *t, uint64_t va);
 int vr_tag_at(const struct vranges *t, uint64_t va);
 
 /* Reference counting for physical frames shared across address spaces
- * (MAP_SHARED). Unshared frames are not in the table (implicit ref 1). */
+ * (MAP_SHARED and COW fork). Unshared frames are not in the table (implicit ref 1). */
 int phys_ref(uint64_t frame);
 int phys_unref(uint64_t frame);
+int phys_refcount(uint64_t frame);
 
 /* Bytes from va on, up to n, that all allow prot. */
 uint64_t vr_span(const struct vranges *t, uint64_t va, uint64_t n, int prot);

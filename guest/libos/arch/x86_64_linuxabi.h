@@ -53,6 +53,8 @@
 #define SYS_sched_yield     24
 #define SYS_mincore         27
 #define SYS_madvise         28
+#define SYS_msync           26
+#define SYS_memfd_create    319
 #define SYS_dup             32
 #define SYS_dup2            33
 #define SYS_getpid          39

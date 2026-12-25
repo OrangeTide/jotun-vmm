@@ -74,10 +74,26 @@ vm_fault(struct vmfault *f)
                                  : in_copy ? VMF_EFAULT : VMF_FATAL;
         return 0;
     }
-    /* A page that is already there needs no backing: a sibling mapped it, or
-     * an mprotect on another cpu has updated the table but not the entries yet.
-     * Retrying faults again until the entries catch up. */
+    /* A page that is already there needs no backing: either it is a COW
+     * write fault on a shared private page, or a sibling mapped it / an
+     * mprotect on another cpu updated the table. */
     if (f->present || vmspace_lookup(cur_vmspace, f->va)) {
+        if ((need & PROT_WRITE) && (prot & PROT_WRITE) &&
+            vr_tag_at(t, f->va) != VR_SHARED) {
+            int cr = vmspace_cow(cur_vmspace, f->va, prot);
+            if (cr > 0) {
+                vmspace_fault_tlb(f->va);
+                vr_unlock(t);
+                f->result = VMF_FILL;
+                return 1;
+            }
+            if (cr < 0) {
+                vr_unlock(t);
+                f->result = f->from_user ? VMF_SIGNAL
+                                         : in_copy ? VMF_EFAULT : VMF_FATAL;
+                return 0;
+            }
+        }
         vr_unlock(t);
         f->result = VMF_RETRY;
         return 1;

@@ -474,6 +474,7 @@ void
 vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot)
 {
     uint64_t attr = user_attr(prot);
+    struct vranges *r = vmspace_ranges(as);
 
     for (uint64_t va = lo; va < hi; va += VM_PAGE) {
         uint64_t *e = walk_hw(as, va, 0);
@@ -482,9 +483,52 @@ vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot)
         /* Newly executable: the frame may have held other code before. */
         if ((prot & PROT_EXEC) && (*e & D_UXN))
             arch_sync_icache((void *)(uintptr_t)va, VM_PAGE);
-        map_attr(as, va, pte_frame16(*e), attr);
+        uint64_t f = pte_frame16(*e);
+        uint64_t a = attr;
+        if ((prot & PROT_WRITE) && (!r || vr_tag_at(r, va) != VR_SHARED) &&
+            phys_refcount(f) > 1)
+            a |= D_AP_RO;
+        map_attr(as, va, f, a);
     }
     __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb");
+}
+
+int
+vmspace_cow(vmspace_t as, uint64_t va, int prot)
+{
+    va &= ~(VM_PAGE - 1);
+    uint64_t *e = walk_hw(as, va, 0);
+    if (!e || !(*e & 1) || !(*e & D_AP_RO))
+        return 0;
+    uint64_t old = pte_frame16(*e);
+    if (phys_refcount(old) <= 1) {
+        map_attr(as, va, old, user_attr(prot));
+        __asm__ volatile ("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
+                          : : "r"(va >> 12) : "memory");
+        return 1;
+    }
+    uint64_t nf = phys_alloc();
+    if (!nf)
+        return -1;
+    uint8_t *dstp = phys_to_virt(nf);
+    for (uint64_t off = 0; off < VM_PAGE; off += 64)
+        __asm__ volatile ("dc ivac, %0" : : "r"(dstp + off) : "memory");
+    __asm__ volatile ("dsb ish" ::: "memory");
+    arch_user_copy_page(dstp, va, phys_to_virt(old));
+    __asm__ volatile ("dsb ish" ::: "memory");
+    if (prot & PROT_EXEC) {
+        for (uint64_t off = 0; off < VM_PAGE; off += 64)
+            __asm__ volatile ("ic ivau, %0" : : "r"(dstp + off) : "memory");
+        __asm__ volatile ("dsb ish; isb" ::: "memory");
+    }
+    if (map_attr(as, va, nf, user_attr(prot)) != 0) {
+        phys_free(nf);
+        return -1;
+    }
+    __asm__ volatile ("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
+                      : : "r"(va >> 12) : "memory");
+    phys_unref(old);
+    return 1;
 }
 
 uint64_t
@@ -1116,6 +1160,7 @@ vmspace_destroy(vmspace_t as)
 }
 
 struct clone_ctx {
+    vmspace_t       src;
     vmspace_t       dst;
     struct vranges *src_ranges;
     int             src_active; /* the source space is the running one (fork) */
@@ -1129,67 +1174,50 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
 
     if (c->failed)
         return;
+    uint64_t f = pte_frame16(*e);
+    uint64_t attr = *e & ~g_addr;
     if (c->src_ranges && vr_tag_at(c->src_ranges, va) == VR_SHARED) {
-        uint64_t f = pte_frame16(*e);
-        if (phys_ref(f) != 0 || map_attr(c->dst, va, f, *e & ~g_addr) != 0)
+        if (phys_ref(f) != 0 || map_attr(c->dst, va, f, attr) != 0)
             c->failed = 1;
         return;
     }
-    uint64_t nf = phys_alloc();
-    if (!nf) {
+    /* Copy-on-write: share the physical frame read-only in both parent and
+     * child. The first write by either side traps into vmspace_cow. */
+    if (phys_ref(f) != 0) {
         c->failed = 1;
         return;
     }
-    uint8_t *dstp = phys_to_virt(nf);
-    /* The copy below writes the child page through the non-cacheable physmap,
-     * straight to RAM. A previous owner of this physical frame may have left
-     * cache lines over it: a stale clean line would shadow the copy for the
-     * child's cacheable mapping, and a stale dirty line could later evict and
-     * clobber it. Drop them first, by physical address (the caches are physically
-     * tagged). No cacheable alias of the frame exists yet (the child is mapped
-     * below), so none can reappear in between. */
-    for (uint64_t off = 0; off < VM_PAGE; off += 64)
-        __asm__ volatile ("dc ivac, %0" : : "r"(dstp + off) : "memory");
-    __asm__ volatile ("dsb ish" ::: "memory");
-    /* Read the source from the parent's own cacheable user mapping, which is the
-     * running address space during fork, so the copy sees data the parent has
-     * written but not yet cleaned to the point of coherency. A read through the
-     * non-cacheable physmap would miss those dirty cache lines and copy stale RAM.
-     * Only fall back to the physmap if the source space is not the running one.
-     * The page is present and the copy cannot sleep, so the bracketed copy in
-     * arch_user_copy_page is the one kernel opening of user memory here. */
-    arch_user_copy_page(dstp, c->src_active ? va : 0,
-                        phys_to_virt(pte_frame16(*e)));
-    __asm__ volatile ("dsb ish" ::: "memory");
-    /* The copied page may hold code the child will execute, so make the
-     * instruction cache refetch it from memory. */
-    for (uint64_t off = 0; off < VM_PAGE; off += 64)
-        __asm__ volatile ("ic ivau, %0" : : "r"(dstp + off) : "memory");
-    __asm__ volatile ("dsb ish; isb" ::: "memory");
-    if (map_attr(c->dst, va, nf, *e & ~g_addr) != 0)
+    uint64_t ro = attr | D_AP_RO;
+    if (ro != attr)
+        map_attr(c->src, va, f, ro);
+    if (map_attr(c->dst, va, f, ro) != 0)
         c->failed = 1;
 }
 
 vmspace_t
 vmspace_clone(vmspace_t src)
 {
-    struct clone_ctx c = { vmspace_new(), vmspace_ranges(src), 0, 0 };
+    struct clone_ctx c = { src, vmspace_new(), vmspace_ranges(src), 0, 0 };
 
     if (!c.dst)
         return 0;
     c.src_active = ((src & g_addr) == (cur_vmspace & g_addr));
-    user_walk(src, clone_one, &c);
     struct vranges *t = vmspace_ranges(src);
+    if (t)
+        vr_lock(t);
+    user_walk(src, clone_one, &c);
     if (t && !c.failed) {
-        t = vr_clone(t);
-        vmspace_set_ranges(c.dst, t);
-        c.failed = !t;
+        struct vranges *nt = vr_clone(t);
+        vmspace_set_ranges(c.dst, nt);
+        c.failed = !nt;
     }
+    if (t)
+        vr_unlock(t);
     if (c.failed) {
         vmspace_destroy(c.dst);
         return 0;
     }
-    __asm__ volatile ("dsb ish; isb" ::: "memory");
+    __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
     return c.dst;
 }
 
