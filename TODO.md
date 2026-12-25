@@ -210,11 +210,16 @@ Open gaps and bugs, Stage C and general correctness:
       per entry, so the kernel image stays well under the 4 MiB VM_USER_LO floor.
       TASK_MAX stays above LINUX_NPROC (every Linux thread runs on a libOS task).
       linuxforkmax reaches its 200-live self-cap on all three configs (was ~62).
-- [ ] `mount bin host:/bin` is a manual run-config requirement: Node's gyp
+- [x] `mount bin host:/bin` was a manual run-config requirement: Node's gyp
       shells out to `/bin/sh` (python `subprocess` with `shell=True`), and the
-      guest has no `/bin` unless the manifest mounts it. Decide whether to
-      provide a default `/bin` (or a `/bin/sh` the loader always resolves) so
-      every shell-using program does not need the operator to add the mount.
+      guest has no `/bin` unless the manifest mounts it. Resolved by decision,
+      not code: the guest userland, including `/bin/sh`, comes from the image,
+      not the VMM. jotun does not bundle or embed a default shell. A
+      self-contained image carries its own shell (ash, dash, busybox sh, or
+      bash), the way Alpine already boots in-guest with busybox sh. A host
+      `/bin` mount is a narrow linux-on-linux-same-libc dev convenience, not a
+      deployment model: it is meaningless on a macOS host and breaks when the
+      host libc differs from the guest's.
 ### Scaling to a full build (the point of the sandbox)
 
 Building and cross-compiling is the core purpose: a jotun sandbox is
