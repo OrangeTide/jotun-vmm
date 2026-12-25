@@ -332,6 +332,12 @@ LINUX_EXAMPLE_PROGS := $(patsubst build/%,%,$(LINUX_EXAMPLE_BINS))
 ## runs each program with no arguments.
 SMOKE_PROGS := $(filter-out linuxchurn linuxhighmem,$(LINUX_EXAMPLE_PROGS))
 SMOKE_BINS  := $(patsubst %,build/%,$(SMOKE_PROGS))
+## SMOKE_USER runs the guest init program as a non-root user instead of root.
+## Empty (the default) leaves the guest running as uid 0; set it to a "uid[:gid]"
+## or "name[:group]" spec (e.g. SMOKE_USER=1000:1000) to add a "user" line to the
+## manifest. battery.sh runs the whole suite both ways to prove the tests pass
+## under a dropped uid as well as root.
+SMOKE_USER ?=
 EXAMPLE_CC_x86_64  ?= musl-gcc
 EXAMPLE_CC_aarch64 ?= aarch64-linux-musl-gcc
 EXAMPLE_CC ?= $(EXAMPLE_CC_$(ARCH))
@@ -449,6 +455,7 @@ linux-smoke: $(TARGET) libos.elf $(SMOKE_BINS)
 	for p in $(SMOKE_PROGS); do \
 	    printf 'bundle %s\nref root\nsubtree /\ninit bin /%s\ncmdline debug\n' \
 	        "$(BUNDLE_DEPOT)" "$$p" > $$mf; \
+	    [ -z "$(SMOKE_USER)" ] || printf 'user %s\n' "$(SMOKE_USER)" >> $$mf; \
 	    out=`$(EXAMPLE_ENV) $(if $(TIMEOUT),$(TIMEOUT) $(EXAMPLE_SECS)) \
 	        ./$(TARGET) -m $$mf libos.elf 2>&1`; rc=$$?; \
 	    pass=1; \
