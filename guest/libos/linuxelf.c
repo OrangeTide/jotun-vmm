@@ -25,6 +25,7 @@
 #include "random.h"
 #include "string.h"
 #include "task.h"
+#include "uaccess.h"
 #include "jotun_boot.h"      /* JOTUN_BOOT_RWMOUNT_MAX */
 #include "jotun_svc.h"       /* JOTUN_PROG_BASE */
 #include "vmspace.h"
@@ -54,7 +55,7 @@
  * a smaller stack silently grew down into the mmap arena and corrupted it.
  *
  * Below the stack reservation sits a LINUX_STACK_GUARD guard band: mmap never
- * allocates into it, and pf_handle refuses to demand-page it (see pf_guard_lo in
+ * allocates into it, and it is in no range, so pf_handle refuses it (see
  * vmspace.h). A stack frame that overflows past the reservation faults there,
  * which is a clean fatal fault, instead of silently writing into the mmap arena
  * below. The 1 MiB width matches the Linux stack guard gap default; a frame that
@@ -67,10 +68,22 @@
 #define LINUX_STACK_GUARD  (1u * 1024 * 1024)   /* unmapped gap below the stack */
 #define LINUX_STACK_BOTTOM (LINUX_USTACK_TOP - LINUX_USTACK_SIZE)
 #define PAGE_SIZE          VM_PAGE      /* the arch translation granule (vmspace.h) */
+#ifdef ARCH_SIGTRAMP
+/* One read-execute page under the guard band holds the code a signal handler
+ * returns through (Linux keeps it in the vDSO). */
+#define LINUX_SIGPAGE      (LINUX_STACK_BOTTOM - LINUX_STACK_GUARD - PAGE_SIZE)
+#define LINUX_MMAP_TOP     LINUX_SIGPAGE
+#else
+#define LINUX_MMAP_TOP     (LINUX_STACK_BOTTOM - LINUX_STACK_GUARD)
+#endif
 
 /* mmap flags and failure value. */
 #define MAP_PRIVATE   0x02
 #define MAP_FIXED     0x10
+#define MAP_TYPE      0x0f              /* shared or private; one is required */
+#define MAP_FIXED_NOREPLACE 0x100000
+#define PROT_SEM      0x8               /* accepted, no effect */
+#define PROT_GROWSDOWN 0x01000000       /* mprotect: from the start of the mapping */
 #define MAP_ANONYMOUS 0x20
 #define MMAP_FAILED   (-LERR_NOMEM)
 
@@ -165,6 +178,7 @@
 #define SS_DISABLE   2              /* sigaltstack is not installed */
 
 /* A few errnos, returned as negatives in rax the way the kernel does. */
+#define LERR_2BIG   7           /* E2BIG: argv or envp too large */
 #define LERR_BADF   9
 #define LERR_NOMEM  12
 #define LERR_ACCES  13
@@ -558,12 +572,11 @@ struct lpipe {
  * for a real parallel build: configure nests subshells and pipelines, gcc fans
  * out to cc1/as/ld, and a `make -j` holds many such pipelines live at once. The
  * procs and shareds tables are kmalloc'd from the growable kernel heap at init
- * (see linux_tables_init), so a slot costs one struct lshared (~15 KiB, its fd
- * table and mmap-hole list dominate) off the heap, not the sub-VM_USER_LO
+ * (see linux_tables_init), so a slot costs one struct lshared (its fd table
+ * dominates) off the heap, not the sub-VM_USER_LO
  * kernel image. TASK_MAX must stay above this (every thread runs on a libOS
  * task); see task.h. */
 #define LINUX_NPROC  256
-#define LINUX_MMAP_HOLES 256            /* freed mmap spans tracked per address space */
 /* Per-process syscall/fault handler stack (SP_EL1 on arm64). It must hold the
  * deepest kernel chain a syscall can reach. The execve path is the worst case:
  * do_execve builds the new image and user stack with multi-kilobyte local
@@ -752,16 +765,6 @@ struct lshared {
     int      vforking;
     int      vfork_waiter;      /* task id of the blocked parent */
     struct lfd fdtab[LINUX_NFD];
-    /* The heap arena. heap_brk grows up from heap_base (set just above the
-     * loaded program image, which varies by binary); heap_mmap grows down from
-     * heap_mmaptop. munmap reclaims: a freed span at the heap_mmap low-water is
-     * popped back into the bump region, and one in the middle becomes a hole in
-     * mmap_holes that a later mmap reuses first-fit. Without this a program that
-     * churns mmap/munmap (a compiler's gc) exhausts the descending arena though
-     * its live footprint is small. */
-    uint64_t heap_base, heap_brk, heap_mmap, heap_mmaptop;
-    struct { uint64_t va, len; } mmap_holes[LINUX_MMAP_HOLES];
-    int      mmap_nhole;
     /* The current working directory, as a normalized overlay key (bundle-relative,
      * no leading slash; "" is the root). Relative paths resolve against it. It is
      * per-process: shared by a process's threads, copied on fork and on the
@@ -809,6 +812,7 @@ struct lproc {
     int exited;
     long exit_status;
     uint64_t tls;           /* thread pointer (FS base / TPIDR), restored on switch */
+    void    *ubuf;          /* see ubuf_get */
     uint64_t clear_ctid;    /* CLONE_CHILD_CLEARTID: zero + futex-wake on exit */
     /* The signal mask is per thread; sig_pending holds thread-directed signals
      * (tgkill). The alt stack is used when an SA_ONSTACK handler is delivered. */
@@ -840,15 +844,8 @@ static vmspace_t kernel_as;
 static void to_kernel_as(void) { if (kernel_as) vmspace_switch(kernel_as); }
 
 /* Reach the running process's shared state by the bare names the helpers use. */
-static uint64_t sh_heap_base(const struct lshared *sh) { return sh->heap_base; }
-
 #define fds       (lproc_cur->sh->fdtab)
-#define heap_base (lproc_cur->sh->heap_base)
-#define brk_cur   (lproc_cur->sh->heap_brk)
-#define mmap_cur  (lproc_cur->sh->heap_mmap)
-#define mmap_top  (lproc_cur->sh->heap_mmaptop)
-#define mholes    (lproc_cur->sh->mmap_holes)
-#define nhole     (lproc_cur->sh->mmap_nhole)
+#define ranges    (vmspace_ranges(cur_vmspace))   /* also right mid-execve */
 #define cwd_key   (lproc_cur->sh->cwd)
 
 /* Identify the faulting process for the arm64 fatal-fault report: its pid and
@@ -867,14 +864,11 @@ linux_fault_ident(void)
     put_dec(p->tid);
     con_puts(" cur_nr=");
     put_dec(p->cur_nr);
+    struct vranges *t = vmspace_ranges(p->sh->vmspace);
     con_puts(" heap=[");
-    put_hex(heap_base);         /* macros over lproc_cur->sh, which is p */
+    put_hex(t ? t->brk_base : 0);
     con_putc(',');
-    put_hex(brk_cur);
-    con_puts(") mmap=[");
-    put_hex(mmap_cur);
-    con_putc(',');
-    put_hex(mmap_top);
+    put_hex(t ? t->brk : 0);
     con_puts(") kstack=[");
     put_hex((uint64_t)(uintptr_t)p->kstack);
     con_putc(',');
@@ -882,8 +876,7 @@ linux_fault_ident(void)
     con_putc(')');
 }
 
-static long do_execve(const char *path, const char *const *argv,
-                      const char *const *envp);
+static long do_execve(const char *path, uint64_t uargv, uint64_t uenvp);
 #define ACC_X 1
 #define ACC_W 2
 #define ACC_R 4
@@ -1104,8 +1097,7 @@ lx_yield(void)
 
 /* User-pointer access.
  *
- * A Linux process will run in CPL 3 once privilege separation lands, so a
- * pointer it passes to a syscall is untrusted: it may point at kernel memory,
+ * A pointer a process passes to a syscall is untrusted: it may point at kernel memory,
  * the physmap, the page tables, or off the end of the address space. These
  * helpers are the single gate the kernel uses to touch user memory. Each one
  * range-checks the whole span against the user window [VM_USER_LO, VM_USER_HI)
@@ -1113,33 +1105,19 @@ lx_yield(void)
  * kernel read or write at a kernel address (the classic confused-deputy write,
  * where a bad output-buffer pointer turns a syscall into an arbitrary poke).
  *
- * While the guest still shares ring 0 the window pages and the kernel share one
- * page table, so the copy itself is a plain memcpy once the bound passes. When
- * CPL 3 and SMAP arrive, only the copy bodies change (an access-fault fixup and
- * stac/clac around the move); every caller already routes through here, so the
- * bound is enforced from this commit on, before the ring flip. */
+ * The copies themselves are in uaccess.h's routines. They run with the user page's
+ * own permissions and stop at a fault, so a bad page inside the window is
+ * EFAULT too. Nothing else in the kernel may dereference a user address: PAN
+ * (arm64) and SMAP (x86-64) make that fatal. */
 
-/* True if [va, va+n) lies wholly inside the user window and clear of the stack
- * guard band. Overflow-safe: the span test is written so va+n cannot wrap past
- * the top. n == 0 is allowed and always passes (an empty access touches
- * nothing).
- *
- * The guard band is rejected so a process cannot hand the kernel a pointer into
- * it: an in-window address there is the one spot pf_handle refuses to back, so
- * a kernel copy that reached it would fault in ring 0 and halt the guest. Every
- * other in-window page either is mapped or demand-pages on the kernel's touch,
- * so once the guard is excluded a copy helper never faults (short of true OOM).
- * The band straddles the span when it starts below the end and ends above the
- * start. pf_guard_lo == pf_guard_hi (the default before arena_init) is empty
- * and rejects nothing. */
+/* True if [va, va+n) lies wholly inside the user window. Overflow-safe: the span
+ * test is written so va+n cannot wrap past the top. n == 0 always passes (an
+ * empty access touches nothing). Whether the span is mapped, and allows the
+ * access, is for the copy to find out. */
 static int
 user_ok(uint64_t va, uint64_t n)
 {
-    if (va < VM_USER_LO || va >= VM_USER_HI || n > VM_USER_HI - va)
-        return 0;
-    if (n && pf_guard_lo < pf_guard_hi && va < pf_guard_hi && va + n > pf_guard_lo)
-        return 0;                       /* the span touches the stack guard band */
-    return 1;
+    return va >= VM_USER_LO && va < VM_USER_HI && n <= VM_USER_HI - va;
 }
 
 /* Copy n bytes from a user buffer into the kernel. Returns 0, or -LERR_FAULT if
@@ -1149,8 +1127,7 @@ copy_from_user(void *dst, uint64_t usrc, uint64_t n)
 {
     if (!user_ok(usrc, n))
         return -LERR_FAULT;
-    memcpy(dst, (const void *)(uintptr_t)usrc, n);
-    return 0;
+    return arch_user_read(dst, usrc, n) ? -LERR_FAULT : 0;
 }
 
 /* Copy n bytes from the kernel into a user buffer. Returns 0, or -LERR_FAULT. */
@@ -1159,8 +1136,7 @@ copy_to_user(uint64_t udst, const void *src, uint64_t n)
 {
     if (!user_ok(udst, n))
         return -LERR_FAULT;
-    memcpy((void *)(uintptr_t)udst, src, n);
-    return 0;
+    return arch_user_write(udst, src, n) ? -LERR_FAULT : 0;
 }
 
 /* Zero n bytes of a user buffer. Returns 0, or -LERR_FAULT. */
@@ -1169,30 +1145,53 @@ clear_user(uint64_t udst, uint64_t n)
 {
     if (!user_ok(udst, n))
         return -LERR_FAULT;
-    memset((void *)(uintptr_t)udst, 0, n);
-    return 0;
+    return arch_user_zero(udst, n) ? -LERR_FAULT : 0;
 }
 
 /* Copy a NUL-terminated string from user space into dst, at most max bytes
  * including the terminator. Returns the string length (not counting the NUL) on
  * success, -LERR_FAULT if the pointer leaves the window before a NUL is found,
- * or -LERR_NOMEM if the string does not fit in max. Checks each byte's address
- * as it goes, since the length is not known up front. */
+ * or -LERR_NOMEM if the string does not fit in max. Reads in runs that stop at a
+ * page boundary, so it never touches a page the string does not reach. */
 static long
 strncpy_from_user(char *dst, uint64_t usrc, uint64_t max)
 {
     if (max == 0)
         return -LERR_NOMEM;
-    for (uint64_t i = 0; i < max; i++) {
+    for (uint64_t i = 0; i < max; ) {
         uint64_t va = usrc + i;
-        if (!user_ok(va, 1))
+        uint64_t n = PAGE_SIZE - (va & (PAGE_SIZE - 1));
+        if (n > 256)
+            n = 256;
+        if (n > max - i)
+            n = max - i;
+        if (copy_from_user(dst + i, va, n) < 0)
             return -LERR_FAULT;
-        char c = *(const char *)(uintptr_t)va;
-        dst[i] = c;
-        if (c == '\0')
-            return (long)i;
+        for (uint64_t k = 0; k < n; k++)
+            if (dst[i + k] == '\0')
+                return (long)(i + k);
+        i += n;
     }
     return -LERR_NOMEM;              /* no terminator within max bytes */
+}
+
+/* The bounce buffer for the syscall in progress. Backend read and write ops see
+ * only kernel memory; the data crosses to user space here. The pointer lives in
+ * the thread so that do_exit can free it when a signal ends a blocked call. */
+#define UBUF_MAX 65536ul
+
+static void *
+ubuf_get(unsigned long n)
+{
+    return lproc_cur->ubuf = kmalloc(n);
+}
+
+static void
+ubuf_put(void)
+{
+    if (lproc_cur->ubuf)
+        kfree(lproc_cur->ubuf);
+    lproc_cur->ubuf = NULL;
 }
 
 /* The longest user path the syscall layer accepts. Paths normalize to overlay
@@ -1221,25 +1220,35 @@ user_path(uint64_t uptr, char *kbuf, long *err)
     return kbuf;
 }
 
-/* Set up the heap arena above the loaded program image. brk grows up from
- * heap_base (the first page past the highest loaded segment, so it never
- * overlaps the executable or its interpreter); anonymous mmap grows down from
- * just below the user stack at the top of the window. Pages in between fault in
- * on demand, so the arena is lazily backed. */
-static void
-arena_init(uint64_t image_top)
+static int map_user(uint64_t lo, uint64_t hi, int prot, int tag);
+static int protect_user(uint64_t lo, uint64_t hi, int prot);
+
+/* Finish the address space of a freshly loaded image: the stack, the signal
+ * return page, and an empty brk heap. The heap starts at the first page past the
+ * highest loaded segment, so it never overlaps the executable or its interpreter;
+ * mmap places mappings downward from LINUX_MMAP_TOP. The band between that and
+ * the stack stays unmapped, so an overflowing stack faults. Returns 0 or -1. */
+static int
+arena_init(const struct elf_info *exe, uint64_t image_top)
 {
-    heap_base = (image_top + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    if (heap_base < LINUX_HEAP_BASE)
-        heap_base = LINUX_HEAP_BASE;    /* a small image still gets a sane floor */
-    brk_cur = heap_base;
-    /* mmap grows down from just below the guard band, which is itself just below
-     * the stack reservation. The guard is left unmapped; pf_handle refuses it. */
-    mmap_top = (LINUX_STACK_BOTTOM - LINUX_STACK_GUARD) & ~(PAGE_SIZE - 1);
-    mmap_cur = mmap_top;
-    nhole = 0;
-    pf_guard_hi = LINUX_STACK_BOTTOM;
-    pf_guard_lo = mmap_top;
+    uint64_t base = (image_top + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (base < LINUX_HEAP_BASE)
+        base = LINUX_HEAP_BASE;         /* a small image still gets a sane floor */
+    ranges->brk_base = ranges->brk = base;
+
+    int prot = PROT_READ | PROT_WRITE | (exe->exec_stack ? PROT_EXEC : 0);
+    if (map_user(LINUX_STACK_BOTTOM, LINUX_USTACK_TOP, prot, VR_STACK) != 0)
+        return -1;
+#ifdef ARCH_SIGTRAMP
+    static const uint32_t tramp[] = ARCH_SIGTRAMP;
+    if (map_user(LINUX_SIGPAGE, LINUX_SIGPAGE + PAGE_SIZE,
+                 PROT_READ | PROT_WRITE, VR_SIGPAGE) != 0 ||
+        copy_to_user(LINUX_SIGPAGE, tramp, sizeof tramp) < 0 ||
+        protect_user(LINUX_SIGPAGE, LINUX_SIGPAGE + PAGE_SIZE,
+                     PROT_READ | PROT_EXEC) != 0)
+        return -1;
+#endif
+    return 0;
 }
 
 /* The highest address occupied by the loaded image: the executable's end, or
@@ -1258,36 +1267,85 @@ image_top(const struct elf_info *exe, const struct elf_info *interp)
     return top;
 }
 
+/* Map [lo, hi) empty, replacing what was there: pages fault in zeroed. */
+static int
+map_user(uint64_t lo, uint64_t hi, int prot, int tag)
+{
+    int fresh = vr_empty(ranges, lo, hi);
+
+    if (vr_set(ranges, lo, hi, prot, tag) != 0)
+        return -1;
+    /* The old pages may be filled again before they are all dropped, by a thread
+     * using memory that is being replaced under it. It gets either content. */
+    for (uint64_t p = lo; !fresh && p < hi; p += PAGE_SIZE)
+        vmspace_unmap(cur_vmspace, p);
+    return 0;
+}
+
+/* Unmap [lo, hi). The range goes first, so no fault can bring a page back. */
+static int
+unmap_user(uint64_t lo, uint64_t hi)
+{
+    if (vr_empty(ranges, lo, hi))
+        return 0;
+    if (vr_clear(ranges, lo, hi) != 0)
+        return -1;
+    for (uint64_t p = lo; p < hi; p += PAGE_SIZE)
+        vmspace_unmap(cur_vmspace, p);
+    return 0;
+}
+
+/* Change the protection of [lo, hi), all of which must be mapped. */
+static int
+protect_user(uint64_t lo, uint64_t hi, int prot)
+{
+    if (vr_protect(ranges, lo, hi, prot) != 0)
+        return -1;
+    vmspace_protect(cur_vmspace, lo, hi, prot);
+    return 0;
+}
+
 static long
 do_brk(uint64_t want)
 {
-    if (want == 0)
-        return (long)brk_cur;
-    if (want < heap_base || want > mmap_cur)
-        return (long)brk_cur;           /* refuse; caller falls back to mmap */
-    /* Linux returns brk-extended memory zero-filled. When glibc trims the heap
-     * (brk shrinks) and later regrows it, the regrown pages must read as zero.
-     * Release the frames on a shrink so a later regrow faults in fresh zeroed
-     * pages through pf_handle, matching Linux. Without this the pages keep their
-     * pre-shrink content and glibc's allocator can build chunks on dirty memory
-     * and hand out allocations that overlap live ones. The range is page
-     * aligned up, so a partial final page below brk_cur keeps its data. */
-    if (want < brk_cur) {
-        uint64_t lo = (want + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-        for (uint64_t p = lo; p < brk_cur; p += PAGE_SIZE)
-            vmspace_unmap(cur_vmspace, p);
+    struct vranges *t = ranges;
+
+    if (want < t->brk_base || want > LINUX_MMAP_TOP)
+        return (long)t->brk;            /* a query, or refused */
+    uint64_t old = (t->brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    uint64_t new = (want + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (new > old) {
+        if (!vr_empty(t, old, new) ||   /* the caller falls back to mmap */
+            map_user(old, new, PROT_READ | PROT_WRITE, VR_HEAP) != 0)
+            return (long)t->brk;
+    } else if (new < old && unmap_user(new, old) != 0) {
+        /* Shrinking frees the pages, so a heap that regrows reads as zero. glibc
+         * relies on that. */
+        return (long)t->brk;
     }
-    brk_cur = want;
-    return (long)brk_cur;
+    t->brk = want;
+    return (long)want;
 }
 
 /* Defined with the fid pool below; pinned across 9P data transfers. */
 static int fd_mode_ok(const struct lfd *f, int writing);
+static long pread_core(struct lfd *f, void *buf, unsigned long count, uint64_t off);
 static void p9_pin(uint32_t fid);
 static void p9_unpin(uint32_t fid);
 
-/* Copy [off, off+len) of the file open on fd into guest VAs [va, va+len). The
- * writes fault each page in via pf_handle (a zeroed frame), so the tail of the
+/* Whether fd can be mapped. */
+static long
+mmap_file_ok(long fd)
+{
+    struct lfd *f = fd_get(fd);
+    if (!f || (f->kind != FD_RAM && f->kind != FD_9P && f->kind != FD_PROC &&
+               f->kind != FD_DEV))
+        return -LERR_BADF;
+    return fd_mode_ok(f, 0) ? 0 : -LERR_ACCES;
+}
+
+/* Copy [off, off+len) of the file open on fd into guest VAs [va, va+len), which
+ * the caller has mapped writable. The writes fault each page in via pf_handle (a zeroed frame), so the tail of the
  * last page past end-of-file is already zero: that is the implicit .bss fill a
  * file mapping gets for the part of the final page beyond the file. There is no
  * lazy file paging and no copy-on-write; the mapping is a private eager copy,
@@ -1296,180 +1354,121 @@ static long
 mmap_fill(long fd, uint64_t va, uint64_t off, uint64_t len)
 {
     struct lfd *f = fd_get(fd);
-    if (!f || f->kind == FD_CON || f->kind == FD_PIPE || f->kind == FD_DIR)
-        return -LERR_BADF;
-    if (!fd_mode_ok(f, 0))
-        return -LERR_ACCES;
-    uint8_t *dst = (uint8_t *)(uintptr_t)va;
-    if (f->kind == FD_RAM) {                     /* ramfs file: copy from its buffer */
-        struct ramfile *rf = &ramfs[f->ridx];
-        for (uint64_t i = 0; i < len && off + i < rf->len; i++)
-            dst[i] = rf->data[off + i];
-    } else if (f->kind == FD_PROC) {             /* procfs snapshot */
-        struct proc_buf *pb = f->pbuf;
-        for (uint64_t i = 0; i < len && off + i < pb->len; i++)
-            dst[i] = pb->data[off + i];
-    } else {
-        uint64_t done = 0;              /* 9P bundle file: pin the fid across
-                                         * the transfers (each drops the giant
-                                         * lock around its doorbell) so a
-                                         * concurrent close cannot clunk it */
-        p9_pin(f->p9fid);
-        while (done < len) {
-            long n = p9_read(f->p9fid, off + done, dst + done,
-                             (uint32_t)(len - done));
-            if (n <= 0)
-                break;                  /* short read: the rest stays zero */
-            done += (uint64_t)n;
+    uint8_t *k = ubuf_get(UBUF_MAX);
+    if (!k)
+        return -LERR_NOMEM;
+    long rc = 0;
+    uint64_t done = 0;
+    uint32_t fid = f->kind == FD_9P ? f->p9fid : 0;
+    if (fid)
+        p9_pin(fid);                    /* each 9P read drops the giant lock, so
+                                         * a concurrent close must not clunk it */
+    while (done < len) {
+        uint64_t want = len - done < UBUF_MAX ? len - done : UBUF_MAX;
+        long n = fid ? p9_read(fid, off + done, k, (uint32_t)want)
+                     : pread_core(f, k, want, off + done);
+        if (n <= 0)
+            break;                      /* short file: the rest stays zero */
+        if (copy_to_user(va + done, k, (uint64_t)n) < 0) {
+            rc = -LERR_NOMEM;
+            break;
         }
-        p9_unpin(f->p9fid);
+        /* Often library text. Where the icache is not coherent (Apple Silicon)
+         * it may hold lines from this frame's previous life as other code. A
+         * heavy fork/exec load hits this deterministically. No-op on x86. */
+        arch_sync_icache((void *)(uintptr_t)(va + done), (size_t)n);
+        done += (uint64_t)n;
     }
-    /* These bytes are often the text of a shared library the dynamic linker just
-     * mapped file-backed. On a non-coherent-icache arch (HVF/Apple Silicon) the
-     * icache must be invalidated for the written range or the CPU fetches stale
-     * lines, from this frame's previous life as other code, and executes them as
-     * undefined instructions. A heavy fork/exec load (a build) recycles frames
-     * fast enough to hit this deterministically. No-op on x86. */
-    arch_sync_icache(dst, len);
-    return 0;
+    if (fid)
+        p9_unpin(fid);
+    ubuf_put();
+    return rc;
 }
 
-/* Reserve n bytes (page-rounded) of mmap address space: reuse a freed hole
- * first-fit, else bump the descending low-water down. Returns the base VA, or 0
- * if no hole fits and the gap to brk is too small. Does not back the pages; they
- * fault in lazily (a reused hole was fully unmapped by munmap, so it reads as
- * zero, which anonymous mmap requires). */
-static uint64_t
-mmap_reserve(uint64_t n)
-{
-    for (int i = 0; i < nhole; i++) {
-        if (mholes[i].len < n)
-            continue;
-        uint64_t va = mholes[i].va;
-        mholes[i].va += n;
-        mholes[i].len -= n;
-        if (mholes[i].len == 0)
-            mholes[i] = mholes[--nhole];    /* drop the emptied slot */
-        return va;
-    }
-    if (n > mmap_cur - brk_cur)             /* overflow-safe: mmap_cur > brk_cur */
-        return 0;
-    mmap_cur -= n;
-    return mmap_cur;
-}
-
-/* Coalesce the hole list and pop any hole sitting at the low-water back into the
- * bump region, repeating until stable. Keeps the list short (so it rarely
- * overflows) and lets the descending arena recover as soon as its bottom frees. */
-static void
-mmap_coalesce(void)
-{
-    int changed = 1;
-    while (changed) {
-        changed = 0;
-        for (int i = 0; i < nhole; i++) {
-            if (mholes[i].va == mmap_cur) {         /* bottom of the stack: pop it */
-                mmap_cur += mholes[i].len;
-                mholes[i] = mholes[--nhole];
-                changed = 1;
-                break;
-            }
-            for (int j = 0; j < nhole; j++) {       /* merge an adjacent pair */
-                if (i != j && mholes[i].va + mholes[i].len == mholes[j].va) {
-                    mholes[i].len += mholes[j].len;
-                    mholes[j] = mholes[--nhole];
-                    changed = 1;
-                    break;
-                }
-            }
-            if (changed)
-                break;
-        }
-    }
-}
-
-/* Return a freed mmap span [va, va+n) to the arena: record it as a hole (or, if
- * the list is full, leak the address range; the frames were still freed), then
- * coalesce. */
-static void
-mmap_release(uint64_t va, uint64_t n)
-{
-    /* Guard against a double free: if the span is already inside a hole, adding
-     * it again would let mmap_reserve hand the same address out twice. */
-    for (int i = 0; i < nhole; i++)
-        if (va >= mholes[i].va && va + n <= mholes[i].va + mholes[i].len)
-            return;
-    if (nhole < LINUX_MMAP_HOLES) {
-        mholes[nhole].va = va;
-        mholes[nhole].len = n;
-        nhole++;
-    }
-    mmap_coalesce();
-}
-
-/* munmap(addr, len): free the frames under the mmap arena part of the range and
- * return that span to the arena for reuse. Addresses outside [mmap_cur,
- * mmap_top) are not the mmap arena (the image, brk heap, or stack), so they are
- * left untouched. */
+/* munmap(addr, len): works on any part of the user window. */
 static long
 do_munmap(uint64_t addr, uint64_t len)
 {
-    uint64_t n = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    uint64_t va = addr & ~(PAGE_SIZE - 1);
-    if (n == 0)
-        return 0;
-
-    uint64_t lo = va < mmap_cur ? mmap_cur : va;
-    uint64_t hi = va + n > mmap_top ? mmap_top : va + n;
-    if (lo >= hi)
-        return 0;                           /* nothing of it is in the mmap arena */
-
-    for (uint64_t p = lo; p < hi; p += PAGE_SIZE)
-        vmspace_unmap(cur_vmspace, p);
-    mmap_release(lo, hi - lo);
-    return 0;
+    if (addr & (PAGE_SIZE - 1) || len == 0 || len > VM_USER_HI ||
+        addr > VM_USER_HI - len)
+        return -LERR_INVAL;
+    uint64_t hi = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (addr < VM_USER_LO)
+        addr = VM_USER_LO;              /* nothing of the process is below */
+    return addr < hi && unmap_user(addr, hi) != 0 ? -LERR_NOMEM : 0;
 }
 
-/* mmap(addr, len, prot, flags, fd, off). prot is not enforced: pf_handle maps
- * every user page writable, so this grants access, it does not restrict it.
- * MAP_FIXED maps at the exact address (the dynamic linker overlays a file
- * segment onto a span it first reserved); otherwise the mapping is bump
- * allocated descending from the top of the arena. Anonymous pages need nothing,
- * since pf_handle zeroes each frame on first touch. */
+/* mprotect(addr, len, prot). */
+static long
+do_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
+{
+    int down = (prot & PROT_GROWSDOWN) != 0;
+
+    prot &= ~(uint64_t)PROT_GROWSDOWN;
+    if (addr & (PAGE_SIZE - 1) ||
+        prot & ~(uint64_t)(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_SEM))
+        return -LERR_INVAL;
+    if (len == 0)
+        return 0;
+    if (addr < VM_USER_LO || len > VM_USER_HI || addr > VM_USER_HI - len)
+        return -LERR_NOMEM;
+    uint64_t hi = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (down && addr >= LINUX_STACK_BOTTOM)
+        addr = LINUX_STACK_BOTTOM;      /* a loader making the stack executable */
+    return protect_user(addr, hi, (int)(prot & ~(uint64_t)PROT_SEM)) != 0
+               ? -LERR_NOMEM : 0;
+}
+
+/* mmap(addr, len, prot, flags, fd, off). MAP_FIXED maps at the exact address,
+ * replacing what is there (the dynamic linker overlays each file segment onto a
+ * span it first reserved); otherwise the highest free span is used and addr is
+ * ignored. Anonymous pages need nothing more: they fault in zeroed. A file is
+ * copied in, so a shared mapping behaves as a private one. */
 static long
 do_mmap(uint64_t addr, uint64_t len, uint64_t prot, uint64_t flags,
         long fd, uint64_t off)
 {
-    (void)prot;
-    uint64_t n = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    if (n == 0)
+    if (len == 0 || !(flags & MAP_TYPE) || off & (PAGE_SIZE - 1))
+        return -LERR_INVAL;
+    if (len > VM_USER_HI)
         return MMAP_FAILED;
+    uint64_t n = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    int want = (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
+    int file = !(flags & MAP_ANONYMOUS);
 
-    uint64_t va;
-    if (flags & MAP_FIXED) {
-        va = addr & ~(PAGE_SIZE - 1);
-        if (va < VM_USER_LO || n > VM_USER_HI - va)   /* overflow-safe bound */
-            return MMAP_FAILED;
-        /* An overlay inside an existing reservation: do not move mmap_cur. The
-         * frames may already hold stale bytes (the dynamic linker first maps a
-         * library's whole span file-backed, then overlays each segment here),
-         * so clear the range. For a file mapping the file bytes are copied back
-         * over it next; for an anonymous one the zeroing is the whole point
-         * (this is how the .bss overlay must read). */
-        memset((void *)(uintptr_t)va, 0, n);
-    } else {
-        va = mmap_reserve(n);
-        if (va == 0)
-            return MMAP_FAILED;
-        /* A bumped address was never mapped and a reused hole was unmapped by
-         * munmap, so either way an anonymous mapping reads as zero on fault and
-         * needs no eager backing. */
+    /* Check the file before MAP_FIXED drops the old mapping. */
+    if (file) {
+        long e = mmap_file_ok(fd);
+        if (e < 0)
+            return e;
     }
 
-    if (!(flags & MAP_ANONYMOUS) && fd >= 0) {
+    uint64_t va;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        va = addr;
+        if (va & (PAGE_SIZE - 1))
+            return -LERR_INVAL;
+        if (va < VM_USER_LO || va >= VM_USER_HI || n > VM_USER_HI - va)
+            return MMAP_FAILED;
+        if ((flags & MAP_FIXED_NOREPLACE) && !vr_empty(ranges, va, va + n))
+            return -LERR_EXIST;
+    } else {
+        uint64_t floor = (ranges->brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        va = vr_gap(ranges, floor, LINUX_MMAP_TOP, n);
+        if (va == 0)
+            return MMAP_FAILED;
+    }
+
+    if (map_user(va, va + n, file ? PROT_READ | PROT_WRITE : want, VR_MMAP) != 0)
+        return MMAP_FAILED;
+    if (file) {
         long r = mmap_fill(fd, va, off, len);
-        if (r < 0)
+        if (r == 0 && protect_user(va, va + n, want) != 0)
+            r = MMAP_FAILED;
+        if (r < 0) {
+            (void)unmap_user(va, va + n);
             return r;
+        }
     }
     return (long)va;
 }
@@ -2415,15 +2414,9 @@ static uint64_t
 proc_vsize_bytes(struct lshared *sh)
 {
     uint64_t sz = 0;
-    if (sh->img_hi > sh->img_lo)
-        sz += sh->img_hi - sh->img_lo;
-    if (sh->interp_hi > sh->interp_lo)
-        sz += sh->interp_hi - sh->interp_lo;
-    if (sh->heap_brk > sh_heap_base(sh))
-        sz += sh->heap_brk - sh_heap_base(sh);
-    if (sh->heap_mmaptop > sh->heap_mmap)
-        sz += sh->heap_mmaptop - sh->heap_mmap;
-    sz += LINUX_USTACK_SIZE;
+    const struct vranges *t = sh->exited ? NULL : vmspace_ranges(sh->vmspace);
+    for (int i = 0; t && i < t->n; i++)
+        sz += t->r[i].hi - t->r[i].lo;
     return sz;
 }
 
@@ -2671,27 +2664,26 @@ proc_generate(const char *key, struct pgen *g)
     if (strcmp(rest, "maps") == 0) {
         if (!proc_may_access(sh))
             return -LERR_ACCES;
-        if (sh->img_hi > sh->img_lo)
-            pgen_printf(g, "%08llx-%08llx r-xp 00000000 00:00 0          %s\n",
-                        (unsigned long long)sh->img_lo,
-                        (unsigned long long)sh->img_hi,
-                        sh->exe[0] ? sh->exe : "");
-        if (sh->interp_hi > sh->interp_lo)
-            pgen_printf(g, "%08llx-%08llx r-xp 00000000 00:00 0          %s\n",
-                        (unsigned long long)sh->interp_lo,
-                        (unsigned long long)sh->interp_hi,
-                        sh->interp_path);
-        if (sh->heap_brk > sh_heap_base(sh))
-            pgen_printf(g, "%08llx-%08llx rw-p 00000000 00:00 0          [heap]\n",
-                        (unsigned long long)sh_heap_base(sh),
-                        (unsigned long long)sh->heap_brk);
-        if (sh->heap_mmaptop > sh->heap_mmap)
-            pgen_printf(g, "%08llx-%08llx rw-p 00000000 00:00 0\n",
-                        (unsigned long long)sh->heap_mmap,
-                        (unsigned long long)sh->heap_mmaptop);
-        pgen_printf(g, "%08llx-%08llx rw-p 00000000 00:00 0          [stack]\n",
-                    (unsigned long long)LINUX_STACK_BOTTOM,
-                    (unsigned long long)LINUX_USTACK_TOP);
+        const struct vranges *t = sh->exited ? NULL : vmspace_ranges(sh->vmspace);
+        for (int i = 0; t && i < t->n; i++) {
+            const struct vrange *v = &t->r[i];
+            const char *name = "";
+            if (v->tag == VR_IMAGE)
+                name = sh->interp_hi > sh->interp_lo && v->lo >= sh->interp_lo
+                           ? sh->interp_path : sh->exe;
+            else if (v->tag == VR_HEAP)
+                name = "[heap]";
+            else if (v->tag == VR_STACK)
+                name = "[stack]";
+            else if (v->tag == VR_SIGPAGE)
+                name = "[sigpage]";
+            pgen_printf(g, "%08llx-%08llx %c%c%cp 00000000 00:00 0 %s%s\n",
+                        (unsigned long long)v->lo, (unsigned long long)v->hi,
+                        v->prot & PROT_READ ? 'r' : '-',
+                        v->prot & PROT_WRITE ? 'w' : '-',
+                        v->prot & PROT_EXEC ? 'x' : '-',
+                        name[0] ? "         " : "", name);
+        }
         return 0;
     }
     return -LERR_NOENT;
@@ -3053,12 +3045,12 @@ ramfs_grow(struct ramfile *rf, uint32_t need)
     return 0;
 }
 
+static long do_close(long fd);
+
 /* Create a pipe: a reader fd in pfd[0] and a writer fd in pfd[1]. */
 static long
-do_pipe2(int *pfd, int flags)
+do_pipe2(uint64_t upfd, int flags)
 {
-    if (!user_ok((uint64_t)(uintptr_t)pfd, 2 * sizeof *pfd))
-        return -LERR_FAULT;
     int pidx = -1;
     for (int i = 0; i < LINUX_NPIPE; i++)
         if (!pipes[i].used) {
@@ -3103,8 +3095,12 @@ do_pipe2(int *pfd, int flags)
 
     fds[rfd].cloexec = fds[wfd].cloexec = (flags & O_CLOEXEC) ? 1 : 0;
 
-    pfd[0] = rfd;
-    pfd[1] = wfd;
+    int pfd[2] = { rfd, wfd };
+    if (copy_to_user(upfd, pfd, sizeof pfd) < 0) {
+        do_close(rfd);
+        do_close(wfd);
+        return -LERR_FAULT;
+    }
     return 0;
 }
 
@@ -3166,35 +3162,125 @@ fd_mode_ok(const struct lfd *f, int writing)
 static long eventfd_read(struct lfd *f, void *buf, unsigned long count);
 static long eventfd_write(struct lfd *f, const void *buf, unsigned long count);
 
-/* read/write go through the fd's backend ops. The common argument checks stay
- * here; the per-kind body lives in the backend (con_*, pipe_*, ram_*, p9_*,
- * dev_*, eventfd_*, sock_*), selected by fd_set_kind. */
+/* Whether fd still names the file *was described. A backend op may drop the
+ * giant lock, and another thread may close or reuse the slot meanwhile. */
+static int
+fd_same(const struct lfd *f, const struct lfd *was)
+{
+    return f->used && f->kind == was->kind && f->of == was->of &&
+           f->p9fid == was->p9fid && f->ridx == was->ridx;
+}
+
+static long pwrite_core(struct lfd *f, const void *buf, unsigned long count,
+                        uint64_t off);
+
+/* Move count bytes between user memory and a descriptor through a kernel buffer,
+ * a chunk at a time: at *off when given, else through the backend ops (con_*,
+ * pipe_*, ram_*, p9_*, dev_*, eventfd_*, sock_*, chosen by fd_set_kind). A
+ * transfer that has moved something reports that, not a later error. */
 static long
-do_write(long fd, const char *buf, unsigned long len)
+fd_write_user(struct lfd *f, uint64_t ubuf, unsigned long count,
+              const uint64_t *off)
+{
+    if (count && !user_ok(ubuf, count))
+        return -LERR_FAULT;
+    char small[256];
+    unsigned long cap = count < UBUF_MAX ? count : UBUF_MAX;
+    char *k = cap <= sizeof small ? small : ubuf_get(cap);
+    if (!k)
+        return -LERR_NOMEM;
+    struct lfd was = *f;
+    unsigned long done = 0;
+    long rc = 0;
+    do {
+        unsigned long want = count - done < cap ? count - done : cap;
+        unsigned long have = want - arch_user_read(k, ubuf + done, want);
+        if (have == 0 && want) {
+            rc = -LERR_FAULT;
+            break;
+        }
+        rc = off ? pwrite_core(f, k, have, *off + done) : f->ops->write(f, k, have);
+        if (rc <= 0)
+            break;
+        done += (unsigned long)rc;
+        if ((unsigned long)rc < want)
+            break;
+    } while (done < count && fd_same(f, &was));
+    if (k != small)
+        ubuf_put();
+    return done ? (long)done : rc;
+}
+
+/* The mirror. A stream (pipe, socket, console, eventfd) is read once, since a
+ * second read could block with data in hand; a file is read until it is short. */
+static long
+fd_read_user(struct lfd *f, uint64_t ubuf, unsigned long count,
+             const uint64_t *off)
+{
+    if (count && !user_ok(ubuf, count))
+        return -LERR_FAULT;
+    /* Stop short of memory that cannot take the data, before a pipe or socket
+     * has handed any over. */
+    if (count && !(count = vr_span(ranges, ubuf, count, PROT_WRITE)))
+        return -LERR_FAULT;
+    char small[256];
+    unsigned long cap = count < UBUF_MAX ? count : UBUF_MAX;
+    char *k = cap <= sizeof small ? small : ubuf_get(cap);
+    if (!k)
+        return -LERR_NOMEM;
+    int again = off || f->kind == FD_RAM || f->kind == FD_9P ||
+                f->kind == FD_PROC || f->kind == FD_DEV;
+    struct lfd was = *f;
+    unsigned long done = 0;
+    long rc = 0;
+    do {
+        unsigned long want = count - done < cap ? count - done : cap;
+        rc = off ? pread_core(f, k, want, *off + done) : f->ops->read(f, k, want);
+        if (rc <= 0)
+            break;
+        unsigned long left = arch_user_write(ubuf + done, k, (uint64_t)rc);
+        done += (unsigned long)rc - left;
+        if (left) {
+            if (!off && was.of && fd_same(f, &was))
+                was.of->pos -= left;    /* not delivered: leave it unread */
+            rc = -LERR_FAULT;
+            break;
+        }
+        if ((unsigned long)rc < want)
+            break;
+    } while (again && done < count && fd_same(f, &was));
+    if (k != small)
+        ubuf_put();
+    return done ? (long)done : rc;
+}
+
+static long
+do_write(long fd, uint64_t ubuf, unsigned long len)
 {
     struct lfd *f = fd_get(fd);
 
     if (!f || !fd_mode_ok(f, 1))
         return -LERR_BADF;
-    if (len && !user_ok((uint64_t)(uintptr_t)buf, len))
-        return -LERR_FAULT;
-    return f->ops->write(f, buf, len);
+    return fd_write_user(f, ubuf, len, NULL);
 }
 
 static long
-do_writev(long fd, const struct iovec *iov, long cnt)
+do_writev(long fd, uint64_t uiov, long cnt)
 {
     long total = 0;
 
-    if (cnt < 0)
+    if (cnt < 0 || cnt > 1024)          /* UIO_MAXIOV */
         return -LERR_INVAL;
-    if (cnt && !user_ok((uint64_t)(uintptr_t)iov, (uint64_t)cnt * sizeof *iov))
-        return -LERR_FAULT;
     for (long i = 0; i < cnt; i++) {
-        long n = do_write(fd, iov[i].base, iov[i].len);
+        struct iovec v;
+        long n = copy_from_user(&v, uiov + (uint64_t)i * sizeof v, sizeof v);
+        if (n == 0)
+            n = do_write(fd, (uint64_t)(uintptr_t)v.base, v.len);
         if (n < 0)
             return total ? total : n;
         total += n;
+        if ((unsigned long)n < v.len)
+            break;
     }
     return total;
 }
@@ -5500,15 +5586,13 @@ do_getsockopt(long fd, uint64_t optval, uint64_t optlenptr)
 }
 
 static long
-do_read(long fd, void *buf, unsigned long count)
+do_read(long fd, uint64_t ubuf, unsigned long count)
 {
     struct lfd *f = fd_get(fd);
 
     if (!f || !fd_mode_ok(f, 0))
         return -LERR_BADF;
-    if (count && !user_ok((uint64_t)(uintptr_t)buf, count))
-        return -LERR_FAULT;
-    return f->ops->read(f, buf, count);
+    return fd_read_user(f, ubuf, count, NULL);
 }
 
 /* Positioned read into a kernel-accessible buffer, on an already validated
@@ -5607,7 +5691,7 @@ pwrite_core(struct lfd *f, const void *buf, unsigned long count, uint64_t off)
  * linker reads library program headers this way. Pipes and the console have no
  * position, so they are rejected. */
 static long
-do_pread(long fd, void *buf, unsigned long count, uint64_t off)
+do_pread(long fd, uint64_t ubuf, unsigned long count, uint64_t off)
 {
     struct lfd *f = fd_get(fd);
 
@@ -5615,9 +5699,7 @@ do_pread(long fd, void *buf, unsigned long count, uint64_t off)
         return -LERR_BADF;
     if (!fd_mode_ok(f, 0))
         return -LERR_BADF;
-    if (count && !user_ok((uint64_t)(uintptr_t)buf, count))
-        return -LERR_FAULT;
-    return pread_core(f, buf, count, off);
+    return fd_read_user(f, ubuf, count, &off);
 }
 
 /* pwrite: write at an explicit offset without disturbing the fd's own
@@ -5625,7 +5707,7 @@ do_pread(long fd, void *buf, unsigned long count, uint64_t off)
  * file writes through to the host at off. Pipes, the console and directories
  * have no position, so they are rejected, as on Linux. */
 static long
-do_pwrite(long fd, const void *buf, unsigned long count, uint64_t off)
+do_pwrite(long fd, uint64_t ubuf, unsigned long count, uint64_t off)
 {
     struct lfd *f = fd_get(fd);
 
@@ -5633,9 +5715,7 @@ do_pwrite(long fd, const void *buf, unsigned long count, uint64_t off)
         return -LERR_BADF;
     if (!fd_mode_ok(f, 1))
         return -LERR_BADF;
-    if (count && !user_ok((uint64_t)(uintptr_t)buf, count))
-        return -LERR_FAULT;
-    return pwrite_core(f, buf, count, off);
+    return fd_write_user(f, ubuf, count, &off);
 }
 
 /* splice(fd_in, off_in, fd_out, off_out, len, flags): move up to len bytes
@@ -5672,19 +5752,19 @@ do_splice(long fd_in, uint64_t uoff_in, long fd_out, uint64_t uoff_out,
     if (uoff_out && copy_from_user(&out_off, uoff_out, sizeof out_off) != 0)
         return -LERR_FAULT;
 
-    char *buf = kmalloc(len);
+    char *buf = ubuf_get(len);
     if (!buf)
         return -LERR_NOMEM;
 
     long got = uoff_in ? pread_core(fin, buf, len, (uint64_t)in_off)
                        : fin->ops->read(fin, buf, len);
     if (got <= 0) {
-        kfree(buf);
+        ubuf_put();
         return got;                     /* 0 at EOF, or a negative errno */
     }
     long put = uoff_out ? pwrite_core(fout, buf, (unsigned long)got, (uint64_t)out_off)
                         : fout->ops->write(fout, buf, (unsigned long)got);
-    kfree(buf);
+    ubuf_put();
     if (put < 0)
         return put;
     if (uoff_in && put > 0) {
@@ -5728,17 +5808,17 @@ do_sendfile(long out_fd, long in_fd, uint64_t uoff, unsigned long count)
         pos = fin->of ? fin->of->pos : 0;
     }
 
-    char *buf = kmalloc(count);
+    char *buf = ubuf_get(count);
     if (!buf)
         return -LERR_NOMEM;
 
     long got = pread_core(fin, buf, count, pos);
     if (got <= 0) {
-        kfree(buf);
+        ubuf_put();
         return got;
     }
     long put = fout->ops->write(fout, buf, (unsigned long)got);
-    kfree(buf);
+    ubuf_put();
     if (put < 0)
         return put;
     if (uoff) {
@@ -6338,10 +6418,9 @@ meta_path(const char *path, int *isdir, uint64_t *size, uint64_t *ino,
 /* stat a path. follow=1 (stat) resolves a final-component symlink to its
  * target; follow=0 (lstat) stats the link itself and reports it as S_IFLNK. */
 static long
-do_stat_path(const char *path, struct linux_stat *out, int follow)
+do_stat_path(const char *path, uint64_t uout, int follow)
 {
-    if (!user_ok((uint64_t)(uintptr_t)out, sizeof *out))
-        return -LERR_FAULT;
+    struct linux_stat st, *out = &st;
     char key[RAMFS_NAME];
     resolve_path(path, key, sizeof key);
     int sr = walk_key(key, sizeof key, follow, 0);
@@ -6361,6 +6440,7 @@ do_stat_path(const char *path, struct linux_stat *out, int follow)
             out->st_rdev = sp.rdev;
         } else if (dev_lookup(key))
             out->st_mode = S_IFCHR | 0666;      /* a /dev character device */
+        rc = copy_to_user(uout, &st, sizeof st);
     }
     return rc;
 }
@@ -7072,14 +7152,13 @@ fill_statx(struct linux_statx *s, int isdir, uint64_t size, uint64_t ino,
 /* statx(dirfd, path, flags, mask, buf). An empty path with AT_EMPTY_PATH stats
  * the dirfd itself; otherwise the path (ramfs or bundle) is resolved. */
 static long
-do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
+do_statx(long dirfd, const char *path, long flags, uint64_t uout)
 {
+    struct linux_statx stx, *out = &stx;
     int isdir = 0, ischar = 0, issock = 0;
     uint64_t size = 0, ino = 1, mtime = 0;
     struct special sp = { 0, 0 };
 
-    if (!user_ok((uint64_t)(uintptr_t)out, sizeof *out))
-        return -LERR_FAULT;
     if (path && path[0]) {
         char key[RAMFS_NAME];
         resolve_path(path, key, sizeof key);
@@ -7129,18 +7208,12 @@ do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
         out->stx_mode = S_IFCHR | 0666;
     else if (issock)
         out->stx_mode = S_IFSOCK | 0755;
-    return 0;
+    return copy_to_user(uout, &stx, sizeof stx);
 }
 
-static long
-do_fstat(long fd, struct linux_stat *out)
+static void
+fstat_fill(long fd, struct lfd *f, struct linux_stat *out)
 {
-    struct lfd *f = fd_get(fd);
-
-    if (!f)
-        return -LERR_BADF;
-    if (!user_ok((uint64_t)(uintptr_t)out, sizeof *out))
-        return -LERR_FAULT;
     if (f->kind == FD_PIPE) {
         /* Report a FIFO so a tool copies with a read/write loop, not mmap. */
         memset(out, 0, sizeof *out);
@@ -7148,36 +7221,47 @@ do_fstat(long fd, struct linux_stat *out)
         out->st_nlink = 1;
         out->st_blksize = PIPE_CAP;
         out->st_ino = (uint64_t)(0x20000 + f->pidx);
-        return 0;
+        return;
     }
     if (f->kind == FD_DEV) {
         fill_stat(out, 0, 0, f->ino, 0);
         out->st_mode = S_IFCHR | 0666;              /* a /dev character device */
-        return 0;
+        return;
     }
     if (f->kind == FD_CON) {
         fill_stat(out, 0, 0, (uint64_t)fd, 0);      /* console: a plain reg */
-        return 0;
+        return;
     }
     if (f->kind == FD_RAM) {
         fill_stat(out, 0, ramfs[f->ridx].len, (uint64_t)(0x10000 + f->ridx), 0);
         out->st_mode = fd_file_mode(f, &out->st_uid, &out->st_gid);
-        return 0;
+        return;
     }
     if (f->kind == FD_PROC) {
         fill_stat(out, 0, f->pbuf ? f->pbuf->len : 0, f->ino, 0);
         out->st_mode = S_IFREG | 0444;
-        return 0;
+        return;
     }
     if (f->kind == FD_SOCK) {
         fill_stat(out, 0, 0, SOCK_INO_BASE + (uint64_t)f->sidx, 0);
         out->st_mode = S_IFSOCK | 0755;             /* an AF_UNIX socket fd */
-        return 0;
+        return;
     }
     fill_stat(out, f->kind == FD_DIR, f->size, f->ino, 0);
     if (f->kind == FD_DIR || f->kind == FD_9P)
         out->st_mode = fd_file_mode(f, &out->st_uid, &out->st_gid);
-    return 0;
+}
+
+static long
+do_fstat(long fd, uint64_t uout)
+{
+    struct lfd *f = fd_get(fd);
+    struct linux_stat st;
+
+    if (!f)
+        return -LERR_BADF;
+    fstat_fill(fd, f, &st);
+    return copy_to_user(uout, &st, sizeof st);
 }
 
 /* Pack one getdents64 record into buf at `used`. Returns the new `used`, or 0
@@ -7374,18 +7458,8 @@ proc_getdents(struct lfd *f, uint8_t *out, unsigned long used,
  * 0 means the directory is exhausted. Overlay and 9P are not deduplicated, so a
  * created file that shadows a bundle file of the same name lists twice. */
 static long
-do_getdents64(long fd, void *buf, unsigned long count)
+getdents_fill(struct lfd *f, uint8_t *out, unsigned long count)
 {
-    struct lfd *f = fd_get(fd);
-
-    if (!f || fd < 3)
-        return -LERR_BADF;
-    if (f->kind != FD_DIR)
-        return -LERR_NOTDIR;
-    if (count && !user_ok((uint64_t)(uintptr_t)buf, count))
-        return -LERR_FAULT;
-
-    uint8_t *out = buf;
     unsigned long used = 0;
 
     /* Phase 1: the 9P directory stream. The fid and ofile are pinned across
@@ -7492,6 +7566,30 @@ do_getdents64(long fd, void *buf, unsigned long count)
     }
     f->of->dov = RAMFS_MAX;             /* overlay exhausted */
     return (long)used;
+}
+
+static long
+do_getdents64(long fd, uint64_t ubuf, unsigned long count)
+{
+    struct lfd *f = fd_get(fd);
+
+    if (!f || fd < 3)
+        return -LERR_BADF;
+    if (f->kind != FD_DIR)
+        return -LERR_NOTDIR;
+    if (count && !user_ok(ubuf, count))
+        return -LERR_FAULT;
+    if (count > UBUF_MAX)
+        count = UBUF_MAX;
+    uint8_t *k = ubuf_get(count ? count : 1);
+    if (!k)
+        return -LERR_NOMEM;
+    memset(k, 0, count);                /* records are padded: leak nothing */
+    long n = getdents_fill(f, k, count);
+    if (n > 0 && copy_to_user(ubuf, k, (uint64_t)n) < 0)
+        n = -LERR_FAULT;
+    ubuf_put();
+    return n;
 }
 
 /****************************************************************
@@ -7694,6 +7792,8 @@ do_futex(uint64_t uaddr, int op, int val)
 {
     int cmd = op & 0x7f;                /* strip PRIVATE and CLOCK_REALTIME */
 
+    if (uaddr & 3)
+        return -LERR_INVAL;
     if (!user_ok(uaddr, sizeof(int)))
         return -LERR_FAULT;
     /* FUTEX_WAIT_BITSET/WAKE_BITSET carry a bit mask (and the WAIT form an
@@ -7712,7 +7812,10 @@ do_futex(uint64_t uaddr, int op, int val)
          * lock is only dropped inside lx_block, after we are in the wait set,
          * and a wake in that final window is caught by task_block's wake_pending.
          * That closes the lost-wakeup race a bare compare-then-block would have. */
-        if (*(volatile int *)(uintptr_t)uaddr != val)
+        uint32_t cur;
+        if (arch_user_load32(&cur, uaddr))
+            return -LERR_FAULT;
+        if ((int)cur != val)
             return -LERR_AGAIN;         /* value changed: do not block */
         int slot = -1;
         for (int i = 0; i < (int)(sizeof fwaiters / sizeof fwaiters[0]); i++)
@@ -7791,12 +7894,6 @@ do_fork(void)
     csh->sid = parent->sh->sid;
     csh->umask = parent->sh->umask;
     sh_copy_meta(csh, parent->sh);
-    csh->heap_brk = parent->sh->heap_brk;
-    csh->heap_mmap = parent->sh->heap_mmap;
-    csh->heap_mmaptop = parent->sh->heap_mmaptop;
-    csh->mmap_nhole = parent->sh->mmap_nhole;
-    memcpy(csh->mmap_holes, parent->sh->mmap_holes,
-           (size_t)csh->mmap_nhole * sizeof csh->mmap_holes[0]);
 
     inherit_fds(csh);
 
@@ -7865,9 +7962,9 @@ do_clone_thread(uint64_t flags, uint64_t child_stack, uint64_t ptid,
     tf_set_tls(&t->tf, t->tls);         /* where the arch keeps TLS in the frame */
     t->sig_blocked = parent->sig_blocked;   /* a new thread inherits the mask */
     if (flags & CLONE_CHILD_SETTID)
-        *(int *)(uintptr_t)ctid = t->tid;
+        (void)copy_to_user(ctid, &t->tid, sizeof t->tid);
     if (flags & CLONE_PARENT_SETTID)
-        *(int *)(uintptr_t)ptid = t->tid;
+        (void)copy_to_user(ptid, &t->tid, sizeof t->tid);
     t->clear_ctid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
 
     uint8_t fpstate[ARCH_FPSTATE_SIZE] __attribute__((aligned(64)));
@@ -7970,12 +8067,6 @@ do_spawn_vfork(uint64_t flags, uint64_t child_stack)
     csh->umask = parent->sh->umask;
     sh_copy_meta(csh, parent->sh);
     inherit_fds(csh);
-    csh->heap_brk = parent->sh->heap_brk;
-    csh->heap_mmap = parent->sh->heap_mmap;
-    csh->heap_mmaptop = parent->sh->heap_mmaptop;
-    csh->mmap_nhole = parent->sh->mmap_nhole;
-    memcpy(csh->mmap_holes, parent->sh->mmap_holes,
-           (size_t)csh->mmap_nhole * sizeof csh->mmap_holes[0]);
     memcpy(csh->sigact, parent->sh->sigact, sizeof csh->sigact);
     child->sig_blocked = parent->sig_blocked;
 
@@ -8045,12 +8136,9 @@ do_clone3(uint64_t uargs, uint64_t size)
  * completes) passes WNOHANG and must not be parked on the still-running job. */
 #define LINUX_WNOHANG 1
 static long
-do_wait4(long pid, int *status, int options)
+do_wait4(long pid, uint64_t ustatus, int options)
 {
     struct lshared *mysh = lproc_cur->sh;
-
-    if (status && !user_ok((uint64_t)(uintptr_t)status, sizeof *status))
-        return -LERR_FAULT;
 
     /* pid is a pid_t (32-bit). A caller passing -1 (wait for any child) may set
      * only the low 32 bits, so sign-extend before the > 0 and match tests. */
@@ -8068,10 +8156,11 @@ do_wait4(long pid, int *status, int options)
             haskid = 1;
             if (c->exited && c->refs == 0) {
                 int rpid = c->pid;
-                if (status)
-                    *status = c->exit_sig
-                        ? (c->exit_sig & 0x7f)                      /* WIFSIGNALED */
-                        : (int)((c->exit_status & 0xff) << 8);      /* WIFEXITED */
+                int status = c->exit_sig
+                    ? (c->exit_sig & 0x7f)                      /* WIFSIGNALED */
+                    : (int)((c->exit_status & 0xff) << 8);      /* WIFEXITED */
+                int bad = ustatus &&
+                          copy_to_user(ustatus, &status, sizeof status) < 0;
                 task_reap(c->main_task);
                 /* Destroy the child's own space, never a borrowed one (a
                  * posix_spawn child that died before exec still points at the
@@ -8080,7 +8169,7 @@ do_wait4(long pid, int *status, int options)
                     vmspace_destroy(c->vmspace);
                 sh_free_meta(c);
                 c->used = 0;
-                return rpid;
+                return bad ? -LERR_FAULT : rpid;    /* reaped either way */
             }
         }
         if (!haskid)
@@ -8103,11 +8192,13 @@ do_exit(long code, int group)
     struct lproc *t = lproc_cur;
     struct lshared *sh = t->sh;
 
+    ubuf_put();
     /* A joined thread clears its tid word and wakes whoever waits on it. The
      * address was validated when clone/set_tid_address recorded it, but recheck
      * here so a later address-space change cannot turn it into a kernel write. */
-    if (t->clear_ctid && user_ok(t->clear_ctid, sizeof(int))) {
-        *(volatile int *)(uintptr_t)t->clear_ctid = 0;
+    if (t->clear_ctid && !(t->clear_ctid & 3) &&
+        user_ok(t->clear_ctid, sizeof(int)) &&
+        arch_user_store32(t->clear_ctid, 0) == 0) {
         futex_wake(t->clear_ctid, 1);
     }
     t->exited = 1;
@@ -8214,10 +8305,12 @@ linux_fault_entry(long vec, uint64_t addr)
 {
     int si_code = 0;
     int sig = fault_signal(vec, &si_code);
-    if (vec != 14)
-        addr = 0;                       /* cr2 is only meaningful for a page fault */
 
     giant_lock();
+    if (vec != 14)
+        addr = 0;                       /* cr2 is only meaningful for a page fault */
+    else if (vr_prot(ranges, addr) >= 0)
+        si_code = 2;                    /* SEGV_ACCERR: mapped, but not for this */
     struct lproc *t = lproc_cur;
     uint64_t h = t->sh->sigact[sig - 1].handler;
     int caught = (h != SIG_DFL && h != SIG_IGN) && !(t->sig_blocked & SIGBIT(sig));
@@ -8384,15 +8477,22 @@ deliver_signal(int sig, long result, int restart, int si_code, uint64_t si_addr)
         sp = tf_user_sp(&t->tf);
     }
 
+    uint64_t restorer = ka->restorer;
+#ifdef ARCH_SIGTRAMP
+    if (!(flags & SA_RESTORER))
+        restorer = LINUX_SIGPAGE;
+#endif
     uint64_t frame = arch_sigframe_place(sp, onstack);
-    if (!user_ok(frame, arch_sigframe_size())) {
+    struct linux_rt_sigframe kf;
+    struct trapframe was = t->tf;
+    arch_sigframe_build(&kf, frame, &t->tf, sig, ka->handler, flags, restorer,
+                        (uint64_t)result, restart, t->sig_blocked,
+                        altsp, altsize, si_code, 0, 0, si_addr);
+    if (copy_to_user(frame, &kf, sizeof kf) < 0) {
+        t->tf = was;
         t->sh->exit_sig = 11;           /* SIGSEGV: the handler stack is unusable */
         do_exit(0, 1);
     }
-
-    arch_sigframe_build(frame, &t->tf, sig, ka->handler, flags, ka->restorer,
-                        (uint64_t)result, restart, t->sig_blocked,
-                        altsp, altsize, si_code, 0, 0, si_addr);
 
     /* Consume the signal and mask it (and the handler's sa_mask) for the handler,
      * unless SA_NODEFER. rt_sigreturn restores the saved mask. */
@@ -8878,9 +8978,13 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
     case SYS_rseq:
         return 0;                       /* accept and ignore */
     case SYS_mprotect:
+        return do_mprotect((uint64_t)a1, (uint64_t)a2, (uint64_t)a3);
+    case SYS_pkey_mprotect:             /* only the default key exists */
+        if (a4 != -1 && a4 != 0)
+            return -LERR_INVAL;
+        return do_mprotect((uint64_t)a1, (uint64_t)a2, (uint64_t)a3);
     case SYS_madvise:
-    case SYS_pkey_mprotect:             /* no protection keys: ignore the key */
-        return 0;                       /* flat RW map, nothing to enforce */
+        return 0;
     case SYS_pkey_alloc:
         return -LERR_NOSYS;             /* no PKU; callers fall back to mprotect */
     case SYS_io_uring_setup:
@@ -8980,9 +9084,7 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
             return -LERR_BADF;
         if (f->kind != FD_SOCK)
             return -LERR_NOTSOCK;
-        if (a3 && !user_ok((uint64_t)a2, (unsigned long)a3))
-            return -LERR_FAULT;
-        return sock_write(f, (const void *)a2, (unsigned long)a3);
+        return fd_write_user(f, (uint64_t)a2, (unsigned long)a3, NULL);
     }
     case SYS_recvfrom: {
         struct lfd *f = fd_get(a1);
@@ -8990,22 +9092,25 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
             return -LERR_BADF;
         if (f->kind != FD_SOCK)
             return -LERR_NOTSOCK;
-        if (a3 && !user_ok((uint64_t)a2, (unsigned long)a3))
-            return -LERR_FAULT;
-        return sock_read(f, (void *)a2, (unsigned long)a3);
+        return fd_read_user(f, (uint64_t)a2, (unsigned long)a3, NULL);
     }
     case SYS_getrandom: {
         /* getrandom(buf, len, flags): the generator never blocks, so
          * GRND_NONBLOCK and GRND_RANDOM change nothing; any other flag bit
          * is EINVAL, as on Linux. */
-        uint8_t *buf = (uint8_t *)a1;
+        uint8_t buf[256];
         unsigned long len = (unsigned long)a2;
 
         if (a3 & ~7ULL)
             return -LERR_INVAL;
         if (len && !user_ok((uint64_t)a1, len))
             return -LERR_FAULT;
-        random_bytes(buf, len);
+        for (unsigned long d = 0, n; d < len; d += n) {
+            n = len - d < sizeof buf ? len - d : sizeof buf;
+            random_bytes(buf, n);
+            if (copy_to_user((uint64_t)a1 + d, buf, n) < 0)
+                return d ? (long)d : -LERR_FAULT;
+        }
         return (long)len;
     }
     case SYS_prlimit64: {
@@ -9075,20 +9180,20 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return r;
     }
     case SYS_read:
-        return do_read(a1, (void *)a2, (unsigned long)a3);
+        return do_read(a1, (uint64_t)a2, (unsigned long)a3);
     case SYS_pread64:
-        return do_pread(a1, (void *)a2, (unsigned long)a3, (uint64_t)a4);
+        return do_pread(a1, (uint64_t)a2, (unsigned long)a3, (uint64_t)a4);
     case SYS_pwrite64:
-        return do_pwrite(a1, (const void *)a2, (unsigned long)a3, (uint64_t)a4);
+        return do_pwrite(a1, (uint64_t)a2, (unsigned long)a3, (uint64_t)a4);
     case SYS_splice:
         return do_splice(a1, (uint64_t)a2, a3, (uint64_t)a4,
                          (unsigned long)a5, (unsigned int)tf_arg6(&lproc_cur->tf));
     case SYS_sendfile:
         return do_sendfile(a1, a2, (uint64_t)a3, (unsigned long)a4);
     case SYS_write:
-        return do_write(a1, (const char *)a2, (unsigned long)a3);
+        return do_write(a1, (uint64_t)a2, (unsigned long)a3);
     case SYS_writev:
-        return do_writev(a1, (const struct iovec *)a2, a3);
+        return do_writev(a1, (uint64_t)a2, a3);
     case SYS_open: {
         char pb[UPATH_MAX];
         long e;
@@ -9155,7 +9260,7 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         const char *up = user_path((uint64_t)a1, pb, &e);
         if (!up)
             return e;
-        return do_stat_path(up, (struct linux_stat *)a2, nr == SYS_stat);
+        return do_stat_path(up, (uint64_t)a2, nr == SYS_stat);
     }
     case SYS_newfstatat: {
         /* An empty path with AT_EMPTY_PATH means the dirfd itself (fstat);
@@ -9166,29 +9271,29 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         if (!up)
             return e;
         if (up[0] == 0 && (a4 & AT_EMPTY_PATH))
-            return do_fstat(a1, (struct linux_stat *)a3);
+            return do_fstat(a1, (uint64_t)a3);
         const char *p = at_path(a1, up, ab, sizeof ab, &e);
         if (e)
             return e;
-        return do_stat_path(p, (struct linux_stat *)a3,
+        return do_stat_path(p, (uint64_t)a3,
                             !(a4 & AT_SYMLINK_NOFOLLOW));
     }
     case SYS_fstat:
-        return do_fstat(a1, (struct linux_stat *)a2);
+        return do_fstat(a1, (uint64_t)a2);
     case SYS_statx: {
         char pb[UPATH_MAX];
         long e;
         const char *up = user_path((uint64_t)a2, pb, &e);
         if (!up)
             return e;
-        return do_statx(a1, up, a3, (struct linux_statx *)a5);
+        return do_statx(a1, up, a3, (uint64_t)a5);
     }
     case SYS_getdents64:
-        return do_getdents64(a1, (void *)a2, (unsigned long)a3);
+        return do_getdents64(a1, (uint64_t)a2, (unsigned long)a3);
     case SYS_pipe:
-        return do_pipe2((int *)a1, 0);
+        return do_pipe2((uint64_t)a1, 0);
     case SYS_pipe2:
-        return do_pipe2((int *)a1, (int)a2);    /* O_CLOEXEC honored; O_NONBLOCK ignored */
+        return do_pipe2((uint64_t)a1, (int)a2);    /* O_CLOEXEC honored; O_NONBLOCK ignored */
     case SYS_setxattr:
     case SYS_lsetxattr:
     case SYS_fsetxattr:
@@ -9232,10 +9337,8 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return strcmp(tkey, "proc") == 0 ? -LERR_BUSY : -LERR_INVAL;
     }
     case SYS_mremap:
-        /* glibc realloc grows a large (mmap-backed) block with mremap. Our mmap
-         * is a non-reclaiming bump allocator, so a real mremap would just copy
-         * into a fresh region exactly as glibc's own fallback does on ENOSYS.
-         * Report ENOSYS quietly and let glibc do the copy. */
+        /* glibc realloc grows a large (mmap-backed) block with mremap, and copies
+         * into a fresh mapping itself when that is missing. */
         return -LERR_NOSYS;
     case SYS_getgroups: {
         int size = (int)a1;
@@ -9831,8 +9934,7 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         const char *up = user_path((uint64_t)a1, pb, &e);
         if (!up)
             return e;
-        return do_execve(up, (const char *const *)a2,
-                         (const char *const *)a3);
+        return do_execve(up, (uint64_t)a2, (uint64_t)a3);
     }
     case SYS_fork:
     case SYS_vfork:
@@ -9855,7 +9957,7 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
     case SYS_clone3:
         return do_clone3((uint64_t)a1, (uint64_t)a2);
     case SYS_wait4:
-        return do_wait4(a1, (int *)a2, (int)a3);
+        return do_wait4(a1, (uint64_t)a2, (int)a3);
     case SYS_futex:
         return do_futex((uint64_t)a1, (int)a2, (int)a3);
     case SYS_sched_yield:
@@ -9976,7 +10078,8 @@ linux_sys_dispatch(long nr, long a1, long a2, long a3, long a4, long a5)
  * relocate; exe describes the loaded executable and interp the loaded dynamic
  * linker (AT_BASE), or has_interp is 0 for a static image. The argv/envp string
  * pointers must stay valid during the build (they come from boot data or an
- * execve snapshot, never live user memory that this overwrites). */
+ * execve snapshot, never live user memory that this overwrites). Returns 0 if
+ * the stack cannot be written. */
 static uint64_t
 build_stack_vec(const char *const *argv, int argc,
                 const char *const *envp, int envc,
@@ -9994,35 +10097,38 @@ build_stack_vec(const char *const *argv, int argc,
      * there), so data flush against it makes those benign over-reads fatal. The
      * headroom page instead faults in zeroed on the first over-read, which also
      * stops any scan that runs past AT_RANDOM. */
-    uint8_t *sp = (uint8_t *)(uintptr_t)(LINUX_USTACK_TOP - PAGE_SIZE);
+    uint64_t sp = LINUX_USTACK_TOP - PAGE_SIZE;
 
     /* 16 bytes for AT_RANDOM at the top of the block, from the guest's
      * cryptographic generator, as Linux places it, above the argv and
      * env strings. */
-    sp -= 16;
-    uint8_t *rnd = sp;
-
-    random_bytes(rnd, 16);
+    uint8_t rnd[16];
+    random_bytes(rnd, sizeof rnd);
+    sp -= sizeof rnd;
+    uint64_t urnd = sp;
+    int bad = copy_to_user(sp, rnd, sizeof rnd) < 0;
 
     for (int i = envc - 1; i >= 0; i--) {
         size_t len = strlen(envp[i]) + 1;
         sp -= len;
-        memcpy(sp, envp[i], len);
-        envpp[i] = (char *)sp;
+        bad |= copy_to_user(sp, envp[i], len) < 0;
+        envpp[i] = (char *)(uintptr_t)sp;
     }
     for (int i = argc - 1; i >= 0; i--) {
         size_t len = strlen(argv[i]) + 1;
         sp -= len;
-        memcpy(sp, argv[i], len);
-        argp[i] = (char *)sp;
+        bad |= copy_to_user(sp, argv[i], len) < 0;
+        argp[i] = (char *)(uintptr_t)sp;
     }
 
     /* The control block below that, 16-byte aligned as the entry contract wants
      * rsp (pointing at argc) to be. Words: argc, argv[0..], NULL, envp[0..],
      * NULL, LINUX_NAUXV auxv pairs. */
     int nwords = 1 + argc + 1 + envc + 1 + 2 * LINUX_NAUXV;
-    uint64_t *blk = (uint64_t *)((uintptr_t)sp - (uintptr_t)nwords * 8);
-    blk = (uint64_t *)((uintptr_t)blk & ~(uintptr_t)0xF);
+    uint64_t ublk = (sp - (uint64_t)nwords * 8) & ~0xFULL;
+    uint64_t *blk = kmalloc((size_t)nwords * 8);
+    if (!blk)
+        return 0;
 
     int w = 0;
     blk[w++] = (uint64_t)argc;
@@ -10039,7 +10145,7 @@ build_stack_vec(const char *const *argv, int argc,
     blk[w++] = AT_ENTRY;  blk[w++] = exe->entry;
     blk[w++] = AT_EXECFN; blk[w++] = (uintptr_t)argp[0];
     blk[w++] = AT_PAGESZ; blk[w++] = VM_PAGE;
-    blk[w++] = AT_RANDOM; blk[w++] = (uintptr_t)rnd;
+    blk[w++] = AT_RANDOM; blk[w++] = urnd;
     uint32_t auid = lproc_cur ? lproc_cur->sh->uid : 0;
     uint32_t aeuid = lproc_cur ? lproc_cur->sh->euid : 0;
     uint32_t agid = lproc_cur ? lproc_cur->sh->gid : 0;
@@ -10052,39 +10158,36 @@ build_stack_vec(const char *const *argv, int argc,
     blk[w++] = AT_HWCAP;  blk[w++] = 0;
     blk[w++] = AT_NULL;   blk[w++] = 0;
 
-    return (uint64_t)(uintptr_t)blk;
+    bad |= copy_to_user(ublk, blk, (uint64_t)w * 8) < 0;
+    kfree(blk);
+    return bad ? 0 : ublk;
 }
 
 /* Copy a NULL-terminated user vector of string pointers into out[] with the
- * strings packed into buf. Returns the count. Snapshotting the strings lets
- * execve overwrite the old image (where argv may live) before building the new
- * stack from them. */
-static int
-copy_uvec(const char *const *uvec, const char **out, char *buf, size_t buflen)
+ * strings packed into buf. Returns the count, -LERR_FAULT for a bad pointer, or
+ * -LERR_2BIG if they do not fit. Snapshotting the strings lets execve overwrite
+ * the old image (where argv may live) before building the new stack from them. */
+static long
+copy_uvec(uint64_t uvec, const char **out, char *buf, size_t buflen)
 {
-    int n = 0;
     size_t off = 0;
 
     if (!uvec)
         return 0;
-    while (n < LINUX_MAX_ARGS - 1) {
-        /* The pointer slot and the string it names both live in user memory;
-         * validate the slot, then bounce the string. A fault or a full buffer
-         * ends the vector here, as a too-long argv would on Linux. */
-        if (!user_ok((uint64_t)(uintptr_t)&uvec[n], sizeof uvec[n]))
-            break;
-        const char *s = uvec[n];
-        if (!s)
-            break;
-        long len = strncpy_from_user(buf + off, (uint64_t)(uintptr_t)s,
-                                     buflen - off);
+    for (int n = 0; n < LINUX_MAX_ARGS - 1; n++) {
+        uint64_t p;
+        if (copy_from_user(&p, uvec + (uint64_t)n * sizeof p, sizeof p) < 0)
+            return -LERR_FAULT;
+        if (!p)
+            return n;
+        long len = off < buflen ? strncpy_from_user(buf + off, p, buflen - off)
+                                : -LERR_NOMEM;
         if (len < 0)
-            break;
+            return len == -LERR_NOMEM ? -LERR_2BIG : len;
         out[n] = buf + off;
         off += (size_t)len + 1;
-        n++;
     }
-    return n;
+    return -LERR_2BIG;
 }
 
 /* Scratch for one execve's argv and envp strings, split half and half (so a
@@ -10092,8 +10195,7 @@ copy_uvec(const char *const *uvec, const char **out, char *buf, size_t buflen)
  * commands far larger than a compiler invocation: a directory's built-in.a
  * recipe is one `sh -c` string that printfs every member object path (hundreds
  * for a driver like nouveau), tens of kilobytes in a single argument. If a
- * string does not fit, copy_uvec drops it, so the shell is handed `-c` with no
- * command. Size the half well above the largest such command. The block is
+ * string does not fit, execve fails with E2BIG. Size the half well above the largest such command. The block is
  * kmalloc'd per execve from the growable kernel heap, not reserved. */
 #define EXEC_STR_MAX (512u * 1024u)
 
@@ -10179,7 +10281,7 @@ may_exec(char *key, size_t n)
  * across the exec, as on Linux. The program may come from a bundle or host
  * mount (over 9P) or from the writable overlay (an in-memory image). */
 static long
-do_execve(const char *path, const char *const *argv, const char *const *envp)
+do_execve(const char *path, uint64_t uargv, uint64_t uenvp)
 {
     char relbuf[RAMFS_NAME];
     resolve_path(path, relbuf, sizeof relbuf);
@@ -10205,8 +10307,17 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
     const char **na2 = ne + LINUX_MAX_ARGS;
     char **bsa = (char **)(na2 + LINUX_MAX_ARGS);
     char **bse = bsa + LINUX_MAX_ARGS;
-    int argc = copy_uvec(argv, na, sbuf, EXEC_STR_MAX / 2);
-    int envc = copy_uvec(envp, ne, sbuf + EXEC_STR_MAX / 2, EXEC_STR_MAX / 2);
+    int argc = 0, envc = 0;
+    long ur = copy_uvec(uargv, na, sbuf, EXEC_STR_MAX / 2);
+    if (ur >= 0) {
+        argc = (int)ur;
+        ur = copy_uvec(uenvp, ne, sbuf + EXEC_STR_MAX / 2, EXEC_STR_MAX / 2);
+        envc = (int)ur;
+    }
+    if (ur < 0) {
+        kfree(sbuf);
+        return ur;
+    }
     if (argc == 0) {                    /* execve needs at least argv[0] */
         na[0] = rel;
         argc = 1;
@@ -10411,9 +10522,10 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
         if (lproc_cur->sh->sigact[s].handler != SIG_IGN)
             memset(&lproc_cur->sh->sigact[s], 0, sizeof lproc_cur->sh->sigact[s]);
 
-    arena_init(image_top(&exe, &interp));   /* fresh heap above the new image */
+    int ar = arena_init(&exe, image_top(&exe, &interp));    /* fresh heap and stack */
     sh_set_meta(lproc_cur->sh, rel, &exe, &interp, na, argc, ne, envc);
-    uint64_t rsp = build_stack_vec(na, argc, ne, envc, &exe, &interp, bsa, bse);
+    uint64_t rsp = ar == 0 ? build_stack_vec(na, argc, ne, envc, &exe, &interp,
+                                             bsa, bse) : 0;
     kfree(shbuf);
     kfree(sbuf);
 
@@ -10424,6 +10536,10 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
     }
     if (!borrowed)
         vmspace_destroy(old);           /* release the replaced image's frames */
+    if (!rsp) {                         /* too late to return an error */
+        lproc_cur->sh->exit_sig = SIGKILL;
+        do_exit(0, 1);
+    }
 
     giant_unlock();                     /* linux_jump never returns to the dispatcher */
     linux_jump(entry, rsp);             /* enter the new image; does not return */
@@ -10472,20 +10588,24 @@ linux_phys_init(void)
     }
 }
 
-/* Build a fresh address space. The user stack is demand-paged like the rest of
- * the window: pf_handle backs each stack page on first touch (a user access, or
- * a kernel copy_*_user into an initial-stack page build_stack has not reached
- * yet), and the guard band below it still faults because pf_handle refuses that
- * range. Pre-mapping the whole 8 MiB reservation here was the scaling ceiling: a
- * process cost 2048 frames before it ran, and fork copied every one of them, so
- * a handful of live processes exhausted the frame pool. Demand paging makes a
- * fresh process and a fork cost only the pages actually touched (tens of KiB),
- * which is what lets a real build hold many processes live at once. Returns the
+/* Build a fresh address space with an empty range table. Nothing is mapped yet;
+ * the loader and arena_init add the ranges and pf_handle backs each page on first
+ * touch. Mapping the whole 8 MiB stack here was once the scaling ceiling: a
+ * process cost 2048 frames before it ran, and fork copied them all. Returns the
  * vmspace, or 0. */
 static vmspace_t
 linux_vmspace_setup(void)
 {
-    return vmspace_new();
+    vmspace_t as = vmspace_new();
+    struct vranges *t = as ? vr_new() : NULL;
+
+    if (as && !t) {
+        vmspace_destroy(as);
+        return 0;
+    }
+    if (as)
+        vmspace_set_ranges(as, t);
+    return as;
 }
 
 static const char *
@@ -10843,6 +10963,8 @@ linux_elf_run(const char *file)
     task_set_proc(p);                   /* so the resume hook restores it later */
     lproc_cur = p;
     vmspace_switch(p->sh->vmspace);     /* user window now demand-maps on fault */
+    if (boot_kprot_test() && kprot_selftest() != 0)
+        arch_halt();                    /* a kprot guarantee is not in force */
     p->sh->pgid = p->sh->pid;
     p->sh->sid = p->sh->pid;
     con_fg_pgrp = p->sh->pgid;
@@ -10971,7 +11093,10 @@ linux_elf_run(const char *file)
     }
 
     fds_init();
-    arena_init(image_top(&exe, &interp));
+    if (arena_init(&exe, image_top(&exe, &interp)) != 0) {
+        con_puts("[bin] no memory for the address space\n");
+        return;
+    }
     sh_set_meta(p->sh, curpath, &exe, &interp, kargv, kargc,
                 kenvc ? kenv : NULL, kenvc);
     linux_trap_init();
@@ -10979,6 +11104,10 @@ linux_elf_run(const char *file)
         con_puts("[bin] syscall armed\n");
     uint64_t rsp = build_stack_vec(kargv, kargc, kenvc ? kenv : NULL, kenvc,
                                    &exe, &interp, kargp, kenvp);
+    if (!rsp) {
+        con_puts("[bin] cannot build the initial stack\n");
+        return;
+    }
     if (boot_debug()) {
         con_puts("[bin] stack built\n");
         con_puts("[bin] entering guest\n");

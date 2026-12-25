@@ -130,7 +130,12 @@ main(void)
         failures++;
     }
 #else
+    check_addr("9p ring", 0x4000UL);
+    check_addr("boot block", 0x6000UL);
     check_addr("kernel image", 0x100000UL);
+    check_addr("kernel heap band", 0xdf000000UL);
+    check_addr("physmap", 0x100006000UL);
+    check_addr("kheap va", 0x200000000UL);
 #endif
 
     if (failures) {

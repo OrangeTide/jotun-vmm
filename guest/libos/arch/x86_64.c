@@ -466,22 +466,66 @@ arch_fpu_init(void)
  * page mapped user, so corrupted kernel control flow cannot jump into
  * user-controlled code. All kernel code lives below VM_USER_LO in supervisor
  * pages, so nothing the kernel executes carries the user bit and SMEP changes no
- * legitimate behavior. SMAP (CR4 bit 21) would also stop ring 0 reading or
- * writing user pages outside a stac/clac window; it is left off until every
- * kernel access to user memory is bracketed, or it would fault immediately.
- * Each feature is gated on its CPUID.7.0:EBX bit so a CPU without it still
- * boots. Per-cpu; call once on each. */
-void
+ * legitimate behavior. SMAP (CR4 bit 21) also stops ring 0 reading or writing
+ * user pages outside the stac/clac window in uaccess. EFER.NXE lets a user page
+ * be non-executable. Each feature is gated on its CPUID bit so a CPU without it
+ * still boots. Per-cpu; call once on each. */
+/* Nonzero once CR4.SMAP is on: the entry paths and user copies then use CLAC and
+ * STAC, which are undefined on a cpu without it. */
+uint8_t x86_smap;
+
+static uint32_t kprot_caps;           /* what arch_cpu_harden enabled here */
+
+uint32_t
+arch_kprot(void)
+{
+    return kprot_caps;
+}
+
+/* Nonzero once EFER.NXE is on; page-table bit 63 is reserved without it. */
+uint8_t x86_nx;
+#define MSR_EFER 0xC0000080u
+
+static uint64_t rdmsr(uint32_t msr);
+static void wrmsr(uint32_t msr, uint64_t v);
+
+uint32_t
 arch_cpu_harden(void)
 {
     uint32_t a, b, c, d;
+    uint32_t caps = 0;
     cpuid(7, 0, &a, &b, &c, &d);
     if (b & (1u << 7)) {                /* SMEP supported */
         unsigned long cr4;
         __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
         cr4 |= (1UL << 20);             /* SMEP */
+        caps |= KPROT_USER_NOEXEC;
         __asm__ volatile ("mov %0, %%cr4" : : "r"(cr4));
     }
+    if (b & (1u << 20)) {               /* SMAP: see uaccess.h */
+        unsigned long cr4;
+        __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+        cr4 |= (1UL << 21);
+        __asm__ volatile ("mov %0, %%cr4" : : "r"(cr4));
+        x86_smap = 1;
+        caps |= KPROT_USER_NOACCESS;
+    }
+    /* CR0.WP: a kernel write honours a read-only user page, so a user copy into
+     * one is EFAULT. */
+    unsigned long cr0;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0 | (1UL << 16)));
+
+    cpuid(0x80000001u, 0, &a, &b, &c, &d);
+    if (d & (1u << 20)) {               /* NX supported */
+        wrmsr(MSR_EFER, rdmsr(MSR_EFER) | (1u << 11));
+        x86_nx = 1;
+        caps |= KPROT_USER_PROT;        /* NX makes page protections stick */
+        caps |= KPROT_KERNEL_NOEXEC;    /* kernel data pages carry NX */
+    }
+    caps |= KPROT_KERNEL_NOWRITE;       /* kernel text is read-only under CR0.WP */
+    kprot_caps = caps;
+    return caps;
 }
 
 void

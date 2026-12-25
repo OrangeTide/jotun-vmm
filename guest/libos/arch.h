@@ -7,6 +7,8 @@
 #define LIBOS_ARCH_H
 
 #include <stddef.h>
+#include "kprot.h"
+
 #include <stdint.h>
 
 /* Write one byte to the console device, blocking until it accepts the byte.
@@ -94,9 +96,10 @@ void arch_traps_init(unsigned long id);
  * around a preemptive interrupt (which saves it around the handler). Must
  * run once per cpu at boot, before any task starts. */
 void arch_fpu_init(void);
-/* Enable the CPU ring-3 containment features (SMEP, and SMAP once the kernel's
- * user accesses are all bracketed). Per-cpu; a no-op where unsupported. */
-void arch_cpu_harden(void);
+/* Enable this cpu's kernel/user isolation features (PAN and PXN, SMAP and
+ * SMEP, NX) and return the guarantees now in force (kprot.h). Per-cpu; a
+ * feature the cpu lacks is simply absent from the result. */
+uint32_t arch_cpu_harden(void);
 
 /* Enable this cpu's interrupt controller so it can receive the event vector
  * (the preemption tick and device events) from the host's in-kernel APIC. On

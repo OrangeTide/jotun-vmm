@@ -13,7 +13,11 @@
 set -u
 cd "$(dirname "$0")/.."
 ROOTFS=${BATTERY_ROOTFS:-$HOME/debroot}
-LINUX_CC=${LINUX_CC:-aarch64-linux-musl-gcc}
+case "$(uname -m)" in
+    x86_64) default_cc=musl-gcc ;;
+    *)      default_cc=aarch64-linux-musl-gcc ;;
+esac
+LINUX_CC=${LINUX_CC:-$default_cc}
 IMAGE=${BATTERY_IMAGE:-debian:stable-slim}
 W=build/battery
 mkdir -p "$W" build
@@ -50,15 +54,20 @@ else
     echo "need $LINUX_CC, or a rootfs with gcc in BATTERY_ROOTFS"; exit 1
 fi
 
+echo "== kprot self-test"
+make -s linux-kprot || fail=1
+
 for u in "" 1000:1000; do
     echo "== suite as ${u:-root}"
     make -s linux-smoke SMOKE_USER="$u" || fail=1
 done
 
-echo "== permission table on Linux"
+echo "== security tests on Linux"
 if docker info >/dev/null 2>&1; then
-    docker run --rm -i "$IMAGE" sh -c 'cat > /m && chmod 755 /m && uname -sr && /m' \
-        < build/linuxsecmatrix || fail=1
+    for p in linuxsecmatrix linuxuptr linuxmprotect; do
+        docker run --rm -i "$IMAGE" sh -c 'cat > /m && chmod 755 /m && uname -sr && /m' \
+            < build/$p || fail=1
+    done
 else
     echo "skipped: no docker"
 fi

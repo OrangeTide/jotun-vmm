@@ -113,7 +113,10 @@ exc_common:
     push %r14
     push %r15
 
-    cld
+    cmpb $0, x86_smap(%rip)
+    je 9f
+    clac                       /* user mode, or a user copy, may have set AC */
+9:  cld
     cmpq $8, 120(%rsp)        /* #DF: the fault machinery is itself suspect */
     je 1f
     testb $3, 144(%rsp)       /* saved CS RPL: 3 means the fault was in CPL 3 */
@@ -228,13 +231,18 @@ pf_isr:
     push %r14
     push %r15
 
-    cld
+    cmpb $0, x86_smap(%rip)
+    je 9f
+    clac                       /* user mode, or a user copy, may have set AC */
+9:  cld
     mov %cr2, %rdi             /* arg1: faulting address */
     mov 128(%rsp), %rsi        /* arg2: error code (15 regs + vec above it) */
+    mov 136(%rsp), %rdx        /* arg3: rip */
     call pf_handle
-    test %rax, %rax
+    test %eax, %eax
     jz 4f                      /* 0: not handled; kill the process or report */
 
+5:
     pop %r15
     pop %r14
     pop %r13
@@ -257,6 +265,14 @@ pf_isr:
      * (a kernel bug, or OOM on a demand page) is reported and halts. */
 4:  testb $3, 144(%rsp)        /* saved CS RPL */
     jnz kill_user_fault
+    mov %cr2, %rdi             /* a user copy ends early (uaccess.h) */
+    mov 136(%rsp), %rsi
+    call pf_fixup
+    test %rax, %rax
+    jz 6f
+    mov %rax, 136(%rsp)
+    jmp 5b
+6:
     mov %rsp, %rdi             /* struct faultframe * */
     call fault_report
 3:  cli

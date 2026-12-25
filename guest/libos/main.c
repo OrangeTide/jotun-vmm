@@ -100,9 +100,24 @@ kmain(unsigned long id)
     cpu_init(id);
     arch_traps_init(id);        /* each cpu loads its own trap tables */
     arch_fpu_init();            /* enable FP/SIMD so Linux binaries can use it */
-    arch_cpu_harden();          /* SMEP: ring 0 cannot execute a user page */
     boot_init();                /* parse the boot block before anything reads it;
                                    arch_apic_init needs the interrupt model */
+    uint32_t caps = arch_cpu_harden();   /* PAN/SMAP, PXN/SMEP, NX (kprot.h) */
+    if (id == 0) {
+        con_printf("kprot: %#x", caps);
+        uint32_t missing = KPROT_ALL & ~caps;
+        if (missing) {
+            con_puts(", missing");
+            for (uint32_t b = KPROT_USER_NOACCESS; b <= KPROT_KERNEL_NOWRITE; b <<= 1)
+                if (missing & b)
+                    con_printf(" %s", kprot_name(b));
+        }
+        con_putc('\n');
+        if (missing && boot_kprot_require()) {
+            con_puts("boot: kprot=require, halting\n");
+            arch_halt();
+        }
+    }
     arch_apic_init();           /* enable the local APIC for the event vector */
 
     if (id == 0) {

@@ -114,7 +114,13 @@ linux_syscall_entry:
  * (user runs preemptibly, from linux_jump's 0x202, preserved through each
  * syscall in r11), so IRETQ resumes user code with interrupts enabled. */
 restore_tf:
-    movq TF_RSP(%r15), %rax
+    /* IRETQ to a non-canonical rip faults in ring 0, and a signal frame or
+     * handler can name one. Send it to 0, which faults in ring 3. */
+    movq TF_RCX(%r15), %rax
+    shrq $47, %rax
+    jz 1f
+    movq $0, TF_RCX(%r15)
+1:  movq TF_RSP(%r15), %rax
     pushq $USER_SS
     pushq %rax                      /* user rsp */
     movq TF_R11(%r15), %rax

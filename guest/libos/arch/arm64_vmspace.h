@@ -11,7 +11,8 @@
  *   [VM_KHEAP_LO, VM_KHEAP_HI)  the kernel heap bootstrap band: identity, shared
  *   [VM_KHEAP_HI, RAM top)   vcpu stacks: identity, shared
  *   [VM_DEV_LO, VM_DEV_HI)   the device band (MMU as device): identity, shared
- *   [4 GiB, 4 GiB + RAM)     physmap: all RAM, reached by physical address
+ *   [4 GiB, 4 GiB + RAM)     physmap: all RAM by physical address, with the
+ *                            kernel image's pages split so text is read-only there too
  *   [VM_KHEAP_VA, ...)       the kernel heap growth window: shared, demand-grown
  *
  * 36-bit VA, 16 KiB granule (Apple Silicon's native page): the walk starts at
@@ -23,8 +24,8 @@
  * coherent. The low RAM is mapped as 32 MiB level-2 blocks with the two blocks
  * that straddle the user window (the first, holding the kernel image, and the
  * last, holding the heap band and stacks) punched out into level-3 tables; the
- * physmap is RAM/32 MiB blocks sitting directly in the root table, with no
- * second-level table to go stale. The kernel heap starts in the bootstrap band
+ * physmap is RAM/32 MiB blocks sitting directly in the root table, except its
+ * first block, a level-3 table splitting the kernel image's pages. The kernel heap starts in the bootstrap band
  * above the user window (see x86_64_vmspace.h) and grows on demand into the
  * window at VM_KHEAP_VA, a run of shared level-3 tables vmspace_new installs in
  * every process. The guest boots with the MMU off, so the window becomes
@@ -32,6 +33,9 @@
  * only; the Linux-compat path needs the MMU. */
 #ifndef ARM64_VMSPACE_H
 #define ARM64_VMSPACE_H
+
+#include "vmrange.h"
+#include "vmfault.h"
 
 #include <stdint.h>
 
@@ -54,11 +58,6 @@
  * here, so a single large allocation still gets contiguous VA. */
 #define VM_KHEAP_VA  0x200000000ULL
 
-/* The arch-neutral core passes these to vmspace_map; the AArch64 backend maps
- * every user page the same way (RW at EL1), so the flags carry no bits here. */
-#define VM_W   0x0ULL
-#define VM_U   0x0ULL
-
 typedef uint64_t vmspace_t;                 /* physical address of the L1 table */
 
 /* The active address space (the running process), tracked by vmspace_switch
@@ -66,13 +65,18 @@ typedef uint64_t vmspace_t;                 /* physical address of the L1 table 
 extern void *arch_get_percpu(void);
 #define cur_vmspace (((vmspace_t *)arch_get_percpu())[1])
 
-/* A guard band in the user window that pf_handle refuses to demand-page: a
- * fault in [pf_guard_lo, pf_guard_hi) is reported fatal instead of being backed
- * with a fresh frame. The Linux-compat loader sets it to the gap just below the
- * user stack, so a stack overflow past the reservation faults cleanly rather
- * than silently growing into the mmap arena. lo == hi (the default) disables it. */
-extern uint64_t pf_guard_lo;
-extern uint64_t pf_guard_hi;
+/* The range table of as (vmrange.h), which says what pf_handle may back and with
+ * what protection. NULL for the kernel's own space. vmspace_clone copies it and
+ * vmspace_destroy frees it. */
+struct vranges *vmspace_ranges(vmspace_t as);
+void vmspace_set_ranges(vmspace_t as, struct vranges *t);
+
+/* Give the pages already present in [lo, hi) of the running space this PROT_*
+ * set, on every cpu. The caller has changed the range table first. */
+void vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot);
+
+/* Make a page vm_fault just mapped visible to the faulting cpu. */
+void vmspace_fault_tlb(uint64_t va);
 
 void phys_init(uint64_t lo, uint64_t hi);
 uint64_t phys_alloc(void);
@@ -81,7 +85,7 @@ uint64_t phys_free_pages(void);         /* frames left in the pool */
 void *phys_to_virt(uint64_t p);
 
 vmspace_t vmspace_new(void);
-int vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, uint64_t flags);
+int vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, int prot);
 uint64_t vmspace_lookup(vmspace_t as, uint64_t vaddr);
 uint64_t vmspace_resident(vmspace_t as);    /* user frames mapped in as */
 int vmspace_unmap(vmspace_t as, uint64_t vaddr);
@@ -95,6 +99,6 @@ void kheap_init(void);
 
 /* The data/instruction-abort handler's C half (called from the arm64 exception
  * vector). Demand-maps a user-window page and returns 1, else returns 0. */
-int pf_handle(uint64_t far, uint64_t esr);
+int pf_handle(uint64_t far, uint64_t esr, uint64_t elr, uint64_t spsr);
 
 #endif /* ARM64_VMSPACE_H */

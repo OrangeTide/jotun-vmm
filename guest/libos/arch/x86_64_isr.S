@@ -63,7 +63,10 @@ isr_event:
     jmp 2f
 1:  fxsave (%r12)
 2:
-    cld
+    cmpb $0, x86_smap(%rip)
+    je 9f
+    clac                       /* user mode may have set AC */
+9:  cld
     movq 128(%rbp), %rdi       /* saved CS (15 GP regs then rip sit above rbp) */
     andl $3, %edi              /* arg: the interrupted privilege level */
     call irq_event

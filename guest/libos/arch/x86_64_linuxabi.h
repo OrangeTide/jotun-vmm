@@ -320,7 +320,8 @@ extern void linux_syscall_entry(void);
 extern void linux_jump(uint64_t entry, uint64_t user_rsp) __attribute__((noreturn));
 
 /* Arm the SYSCALL trap on this cpu: enable EFER.SCE, point LSTAR at the handler,
- * set the selectors in STAR, and mask IF and DF on entry.
+ * set the selectors in STAR, and mask AC (which would open SMAP), IF and DF on
+ * entry.
  *
  * STAR[47:32] is the kernel code selector SYSCALL loads (0x08; SS becomes
  * 0x10). STAR[63:48] is the SYSRET selector base: SYSRET would load SS from
@@ -334,7 +335,7 @@ linux_trap_init(void)
     wrmsr(MSR_EFER, read_efer() | 1u);          /* EFER.SCE */
     wrmsr(MSR_STAR, ((uint64_t)0x08u << 32) | ((uint64_t)0x18u << 48));
     wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)linux_syscall_entry);
-    wrmsr(MSR_SFMASK, 0x600u);                  /* mask IF and DF on entry */
+    wrmsr(MSR_SFMASK, 0x40600u);                /* mask AC, IF and DF on entry */
 }
 
 /****************************************************************
@@ -421,21 +422,21 @@ arch_sigframe_ucaddr(const struct trapframe *tf)
     return tf->rsp;
 }
 
-/* Build the frame at the identity-mapped user address `frame` (the caller has
- * range-checked it) and re-point tf at the handler. `result` is the value the
+/* Build in *f the frame the caller will copy to user address `frame`, and
+ * re-point tf at the handler. `result` is the value the
  * interrupted code should see in rax on return; `restart` re-runs the trapped
  * syscall instead (rip back to the SYSCALL, rax back to the call number, which
  * tf still holds here). altsp is reported in uc_stack for a handler that reads
  * it. */
 static inline void
-arch_sigframe_build(uint64_t frame, struct trapframe *tf, int sig,
+arch_sigframe_build(struct linux_rt_sigframe *f, uint64_t frame,
+                    struct trapframe *tf, int sig,
                     uint64_t handler, uint64_t flags, uint64_t restorer,
                     uint64_t result, int restart, uint64_t oldmask,
                     uint64_t altsp, uint64_t altsize,
                     int si_code, int si_pid, int si_uid, uint64_t si_addr)
 {
     (void)flags;
-    struct linux_rt_sigframe *f = (struct linux_rt_sigframe *)(uintptr_t)frame;
     memset(f, 0, sizeof *f);
 
     f->info.si_signo = sig;

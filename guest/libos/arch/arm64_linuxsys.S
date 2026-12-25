@@ -23,7 +23,8 @@
  *
  * The C side (linuxelf.c) provides:
  *   long linux_sys_dispatch(long nr, long a1, long a2, long a3, long a4, long a5)
- *   int  pf_handle(uint64_t far, uint64_t esr)   (arm64_vmspace.c)
+ *   int  pf_handle(uint64_t far, uint64_t esr, uint64_t elr, uint64_t spsr)
+ *   uint64_t pf_fixup(uint64_t far, uint64_t elr)   (arm64_vmspace.c)
  *   void arm64_fault_report(uint64_t far, uint64_t esr, uint64_t elr)  (no return)
  */
 
@@ -337,6 +338,16 @@ abort_entry:
     and     x3, x3, #0xf
     cmp     x3, #0x5                /* EL1h: kernel, not an EL1t app fetch */
     b.ne    .Labort_pf
+    /* An armed kprobe (vm_fault.c) may expect this fetch to fault: pf_fixup
+     * gives its landing pad. Only the kprobe returns nonzero here -- a
+     * uaccess fixup needs a user-window VA, and this VA is not one. */
+    mrs     x0, far_el1
+    mrs     x1, elr_el1
+    bl      pf_fixup
+    cbz     x0, .Lwild_report
+    msr     elr_el1, x0
+    b       .Labort_retry
+.Lwild_report:
     mov     x0, sp                  /* saved x0..x30 */
     mrs     x1, far_el1
     mrs     x2, elr_el1
@@ -346,9 +357,12 @@ abort_entry:
 .Labort_pf:
     mrs     x0, far_el1
     mrs     x1, esr_el1
+    mrs     x2, elr_el1
+    mrs     x3, spsr_el1
     bl      pf_handle
-    cbz     w0, 9f                  /* 0: not a page we can fill -> fatal */
+    cbz     w0, 9f                  /* 0: not a page we can fill */
 
+.Labort_retry:
     ldp     x0,  x1,  [sp, #0]
     ldp     x2,  x3,  [sp, #16]
     ldp     x4,  x5,  [sp, #32]
@@ -374,7 +388,7 @@ abort_entry:
      * fault from the kernel itself (EL1h) is unrecoverable. */
     mrs     x0, spsr_el1
     and     x0, x0, #0xf
-    cbnz    x0, 8f                  /* not EL0t: fatal */
+    cbnz    x0, 7f                  /* not EL0t */
 
     /* Save the faulting app context into lproc_cur->tf (its first field), the
      * way svc_entry does, so linux_fault_entry can run a handler against it. The
@@ -444,10 +458,21 @@ abort_entry:
     bl      linux_fault_entry       /* noreturn: runs the handler or kills */
     b       .
 
-8:
+7:
+    /* The kernel faulted. A user copy ends early (uaccess.h); anything else is
+     * fatal. x29 and x30 are reloaded for the backtrace. */
+    mrs     x0, far_el1
+    mrs     x1, elr_el1
+    bl      pf_fixup
+    cbz     x0, 6f
+    msr     elr_el1, x0
+    b       .Labort_retry
+6:  ldp     x28, x29, [sp, #224]
+    ldr     x30,      [sp, #240]
+
     /* Unrecoverable: report and halt. arm64_fault_report does not return. x29/x30
-     * still hold the fault-time frame pointer and link register (this is the
-     * first bl since the exception), so pass them to dump the kernel call chain. */
+     * hold the fault-time frame pointer and link register, so pass them to dump
+     * the kernel call chain. */
     mov     x4, x29
     mov     x5, x30
     mrs     x0, far_el1

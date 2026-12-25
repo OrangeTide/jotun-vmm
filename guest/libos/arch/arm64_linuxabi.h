@@ -298,10 +298,9 @@ linux_trap_init(void)
  *
  * The AArch64 counterpart of the x86-64 frame in x86_64_linuxabi.h. The layout
  * follows the arm64 kernel: the frame is siginfo then ucontext, and the machine
- * state (uc_mcontext) is last in the ucontext. AArch64 has no SA_RESTORER; the
- * kernel points the return address (x30) at a sigreturn trampoline in the VDSO.
- * There is no VDSO here, so a two-instruction trampoline is written into the
- * frame itself (the user stack is executable) and x30 points at it. The FP state
+ * state (uc_mcontext) is last in the ucontext. The return address (x30) is the
+ * handler's sa_restorer, or else the trampoline below, which the core keeps in a
+ * read-execute page of its own (Linux uses the VDSO). The FP state
  * is not saved, for the reason noted in the x86-64 header; a null terminator in
  * __reserved stops the kernel FP walk.
  *
@@ -337,8 +336,10 @@ struct linux_ucontext {
 struct linux_rt_sigframe {
     struct linux_siginfo info;
     struct linux_ucontext uc;
-    uint32_t tramp[2];              /* mov x8,#__NR_rt_sigreturn ; svc #0 */
 };
+
+/* mov x8, #139 (__NR_rt_sigreturn) ; svc #0 */
+#define ARCH_SIGTRAMP { 0xd2801168u, 0xd4000001u }
 
 static inline uint64_t
 arch_sigframe_size(void)
@@ -362,15 +363,14 @@ arch_sigframe_ucaddr(const struct trapframe *tf)
 }
 
 static inline void
-arch_sigframe_build(uint64_t frame, struct trapframe *tf, int sig,
+arch_sigframe_build(struct linux_rt_sigframe *f, uint64_t frame,
+                    struct trapframe *tf, int sig,
                     uint64_t handler, uint64_t flags, uint64_t restorer,
                     uint64_t result, int restart, uint64_t oldmask,
                     uint64_t altsp, uint64_t altsize,
                     int si_code, int si_pid, int si_uid, uint64_t si_addr)
 {
     (void)flags;
-    (void)restorer;                 /* AArch64 ignores sa_restorer */
-    struct linux_rt_sigframe *f = (struct linux_rt_sigframe *)(uintptr_t)frame;
     memset(f, 0, sizeof *f);
 
     f->info.si_signo = sig;
@@ -394,23 +394,12 @@ arch_sigframe_build(uint64_t frame, struct trapframe *tf, int sig,
     sc->pstate  = tf->pstate;
     *(uint64_t *)f->uc.uc_sigmask = oldmask;
 
-    /* The trampoline: MOVZ x8, #139 ; SVC #0. */
-    f->tramp[0] = 0xd2801168u;      /* mov x8, #0x8b (139 = __NR_rt_sigreturn) */
-    f->tramp[1] = 0xd4000001u;      /* svc #0 */
-    /* These two words are code the handler returns through, just written as data.
-     * On a core whose caches are not coherent the instruction cache would fetch
-     * stale lines for this stack address, so clean the writes to the point of
-     * unification and drop any stale instruction-cache lines for them. This runs
-     * with the process's own address space active, so the trampoline VA resolves. */
-    __asm__ volatile ("dc cvau, %0; dsb ish; ic ivau, %0; dsb ish; isb"
-                      : : "r"(&f->tramp[0]) : "memory");
-
     tf->pc = handler;
     tf->sp = frame;
     tf->x[0] = (uint64_t)sig;
     tf->x[1] = frame + __builtin_offsetof(struct linux_rt_sigframe, info);
     tf->x[2] = frame + __builtin_offsetof(struct linux_rt_sigframe, uc);
-    tf->x[30] = frame + __builtin_offsetof(struct linux_rt_sigframe, tramp);
+    tf->x[30] = restorer;
     tf->pstate = 0x300;             /* EL0t, IRQ and FIQ unmasked: a handler is preemptible too */
 }
 

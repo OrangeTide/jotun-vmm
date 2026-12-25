@@ -33,9 +33,8 @@ x86-64 already runs processes at CPL 3 with the kernel mapped supervisor-only.
 ## 1. arm64 processes at EL0 (done)
 
 **Page tables.** User pages get `AP[1]` (EL0 access) and `PXN`. Kernel, physmap,
-heap and device mappings stay EL1-only and get `UXN`. User pages stay readable,
-writable and executable, because `mprotect` is a no-op today; changing that is
-separate work.
+heap and device mappings stay EL1-only and get `UXN`. What a process may do
+with its own pages is a separate step (below).
 
 **Vectors.** The four lower-EL AArch64 vectors, which hang today, take over the
 syscall, IRQ, abort and SError entries. The current-EL/SP_EL0 vectors become fatal.
@@ -50,16 +49,38 @@ keeps the interrupt mask bits, so a program can turn off its own preemption.
 
 - `SCTLR_EL1`: allow EL0 cache maintenance (`UCI`), `CTR_EL0` reads (`UCT`) and
   `DC ZVA` (`DZE`), which JITs and libc's `memset` use; deny interrupt masking
-  (`UMA=0`). Set `SPAN` so the kernel can still reach user memory.
+  (`UMA=0`). Clear `SPAN` so every exception into the kernel turns PAN on.
 - `CNTKCTL_EL1`: allow EL0 reads of the virtual counter, not the timers.
 - ID register reads from EL0 trap and deliver `SIGILL`. `AT_HWCAP` is 0, so libc
   should not attempt them.
 
 These changes depend on each other and land together.
 
-**Later hardening.** Privileged Access Never would catch a kernel access that
-skipped `copy_from_user`. The remaining direct accesses (futex, clone and exit tid
-words, and string copy) already check the address first, but would need wrapping.
+**Kernel access to user memory (done).** Every access goes through the few
+instructions in `arch/*_uaccess.S`; a bad address there makes the copy fail and the
+syscall return `EFAULT`. Privileged Access Never (SMAP on x86-64) makes any other
+kernel access to a user page fatal. On arm64 this was checked with a kernel that wrote
+to a user pointer directly: it stopped with a permission fault.
+
+The guarantees are named portably in `kprot.h` (no user access, no user execution,
+user protections enforced), and each backend reports which it provides;
+`arch_cpu_harden` enables them. The fault policy itself is shared
+(`vm_fault.c`): backends only decode their fault registers. Boot logs any
+guarantee the cpu lacks, and the `kprot=require` cmdline token refuses to run
+without all of them. The `kprot.test` token runs a boot self-test
+(`kprobe.c`) that attempts each kernel-side violation — writing text at its
+identity address and through the physmap, executing kernel data, loading from
+a user page at EL1/ring 0 — and halts if any succeeds. Kernel mappings use the same vocabulary: in a process
+address space, kernel text is read-only through the physmap as at its identity
+address and kernel data, heap and stacks are non-executable (PXN, NX), split
+at the linker's section bounds.
+
+**Page protections (done).** Each address space has a table of mapped ranges and their
+protections (`vmrange.c`). A page fault is filled only if the table allows that access,
+so unmapped memory faults, text and read-only data cannot be written, and the stack,
+heap and data cannot be executed. `mprotect` and `munmap` change the table and the page
+entries, `fork` copies both, and the kernel's own copies obey them. An arm64 signal
+handler now returns through a small read-execute page instead of code on the stack.
 
 ## 2. FP state on task switch (done)
 
@@ -176,15 +197,13 @@ fixes that. Enforcement is on by default, with no switch to disable it.
 
 - **Isolation:** a uid 1000 program reads and writes the kernel image, boot block,
   heap and physmap; every access must give `SIGSEGV`. Runs on both architectures.
-- **Pointers:** replace the ad hoc ~35-syscall probe with a permanent test in
-  `example/` (picked up by `make linux-smoke`) that expands `linuxefault.c` to
-  every pointer-taking syscall in `linuxelf.c` (paths, buffers, `iovec`, structs,
-  `sockaddr`, poll/epoll arrays, futex words, clone settid/cleartid, and
-  `rt_sigreturn`). Each case runs in a forked child against multiple bad
-  addresses (below `VM_USER_LO`, kernel image, heap/physmap, stack guard band,
-  and spans wrapping past `VM_USER_HI`) and asserts `EFAULT` with the process
-  surviving; fix `copy_uvec` so `execve` returns `EFAULT` on a bad `argv`/`envp`
-  pointer instead of silently treating it as empty.
+- **Pointers (done):** `example/linuxuptr.c` passes bad addresses to every kind of
+  pointer argument and expects `EFAULT` with the process surviving. A bad exit tid
+  word is ignored; a bad signal stack or frame gives `SIGSEGV`. The same binary passes
+  on Linux.
+- **Page protections (done):** `example/linuxmprotect.c` reads, writes and executes
+  memory of each protection and checks the fault reported, and that the kernel, `fork`
+  and other threads see the same rules. It also passes on Linux.
 - **Registers:** all vector registers survive a blocking syscall and a fork, and
   none carries another task's value. A forged signal frame cannot mask interrupts.
 - **Entropy:** RFC 8439 vectors on the host; different bytes after fork, exec and
@@ -194,7 +213,7 @@ fixes that. Enforcement is on by default, with no switch to disable it.
   expectations are not our own guess. Its first run failed 18 of 130 cases in the
   guest; the worst was that a read-only descriptor could be written.
 - **Regression (done):** `make linux-battery` runs the guest suite as root and as uid
-  1000, the table above on Linux (docker), and the compile timing. It has run on
+  1000, the three tests above on Linux (docker), and the compile timing. It has run on
   arm64 only.
 
 **x86-64 KVM verification:** x86-64 guest code (`guest/libos/arch/x86_64_*`) has
@@ -216,5 +235,6 @@ Each step is useful alone and can be committed separately.
 4. Process checks: `/proc`, signals, groups, auxv. Done.
 5. Tables to the heap window; file owners in the overlay, 9P server and `joci`. Done.
 6. File mode enforcement. Done.
-7. Update `unikernel-design.md`, the README and the syscall table. Until step 6 is
-   done, the docs must keep saying that guest users are not isolated.
+7. Update `unikernel-design.md`, the README and the syscall table. Done: those
+   docs now describe the implemented isolation instead of the old single trust
+   domain.

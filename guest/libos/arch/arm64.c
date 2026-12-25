@@ -7,6 +7,7 @@
 #include "print.h"
 #include "boot.h"
 #include "jotun_abi.h"
+#include "vmspace.h"
 
 #include <stdint.h>
 
@@ -123,6 +124,12 @@ arm64_wild_branch_report(const uint64_t *regs, uint64_t far, uint64_t elr,
         ;
 }
 
+static int
+is_user_va(uint64_t va)
+{
+    return va >= VM_USER_LO && va < VM_USER_HI;
+}
+
 void
 arm64_fault_report(uint64_t far, uint64_t esr, uint64_t elr, uint64_t spsr,
                    uint64_t fp, uint64_t lr)
@@ -138,23 +145,24 @@ arm64_fault_report(uint64_t far, uint64_t esr, uint64_t elr, uint64_t spsr,
     con_puts(" spsr=");
     con_puthex(spsr);
     con_puts(" from=");
-    con_puts((spsr & 0xf) == 0x4 ? "EL1t(user)" : "EL1h(kernel)");
-    /* Dump the words around the faulting PC: zeros mean an unfilled page
-     * executed as code, non-zero garbage means a stale/wrong page. The fetch
-     * that faulted proves the page is mapped, so this read is safe. */
+    con_puts((spsr & 0xf) == 0 ? "EL0(user)" : "EL1h(kernel)");
+    /* Dump the words around the faulting PC. The fetch proves the page mapped,
+     * but user memory is out of bounds here: reading it would fault again. */
     con_puts("\n  code@elr-4..+8=");
-    for (int i = -1; i <= 2; i++) {
+    for (int i = -1; i <= 2 && !is_user_va(elr); i++) {
         con_puthex(*(const volatile uint32_t *)(uintptr_t)(elr + (int64_t)i * 4));
         con_putc(' ');
     }
     linux_fault_ident();
     /* The fault-time link register and a walk of the saved frame chain name the
      * kernel call path that branched to the bad PC. Each frame is {saved fp,
-     * saved lr}; stop when fp leaves the kernel's identity region or is zero. */
+     * saved lr}; stop when fp leaves kernel memory. The syscall entry keeps the
+     * user's fp, so the chain ends in one. */
     con_puts("\n  lr=");
     con_puthex(lr);
     con_puts("\n  frames:");
-    for (int i = 0; i < 8 && fp >= 0x400000 && fp < 0x300000000ULL && (fp & 7) == 0; i++) {
+    for (int i = 0; i < 8 && fp >= 0x400000 && fp < 0x300000000ULL && (fp & 7) == 0 &&
+         !is_user_va(fp); i++) {
         uint64_t slr = *(const volatile uint64_t *)(uintptr_t)(fp + 8);
         con_putc(' ');
         con_puthex(slr);
@@ -378,12 +386,34 @@ arch_fpu_init(void)
     __asm__ volatile ("msr cpacr_el1, %0; isb" : : "r"(v));
 }
 
-/* arm64 has no SMEP/SMAP. The EL0/EL1 split already keeps EL1 from executing an
- * EL0-only page, and user-memory containment would use PAN, a separate track
- * mirrored after the x86 sweep. A no-op for now so the shared init path links. */
-void
+static uint32_t kprot_caps;           /* what arch_cpu_harden enabled here */
+
+uint32_t
+arch_kprot(void)
+{
+    return kprot_caps;
+}
+
+/* Report the guarantees this cpu carries. PAN itself is switched on by
+ * mmu_enable (arm64_vmspace.c), which runs before this: SPAN clear, so every
+ * exception into EL1 sets PSTATE.PAN. PXN is set on every user descriptor and
+ * UXN on every non-executable one, so the kernel cannot execute user pages
+ * and their protections hold, on any cpu that implements those bits. */
+uint32_t
 arch_cpu_harden(void)
 {
+    uint64_t mmfr1;
+    __asm__ volatile ("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+
+    uint32_t caps = KPROT_USER_NOEXEC | KPROT_USER_PROT |
+                  KPROT_KERNEL_NOEXEC | KPROT_KERNEL_NOWRITE;
+    /* Kernel text pages are mapped EL1 read-only and every kernel data
+     * mapping (heap band, stacks, heap window, physmap) carries PXN, so
+     * both kernel guarantees hold as well. */
+    if (((mmfr1 >> 20) & 0xf) != 0)        /* FEAT_PAN */
+        caps |= KPROT_USER_NOACCESS;
+    kprot_caps = caps;
+    return caps;
 }
 
 void

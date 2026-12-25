@@ -76,7 +76,7 @@ ifeq ($(OS), Darwin)
     GUEST = libos.elf
     LIBOS_ARCH = guest/libos/arch/arm64.c guest/libos/arch/arm64_ctx.S \
         guest/libos/arch/arm64_boot.S guest/libos/arch/arm64_linuxsys.S \
-        guest/libos/arch/arm64_vmspace.c
+        guest/libos/arch/arm64_vmspace.c guest/libos/arch/arm64_uaccess.S
     # Keep atomic builtins inline (LL/SC or LSE) rather than calling the libgcc
     # outline-atomic helpers, which are absent under -nostdlib.
     GUEST_CFLAGS += -mno-outline-atomics
@@ -97,7 +97,7 @@ else
         LIBOS_ARCH = guest/libos/arch/x86_64.c guest/libos/arch/x86_64_ctx.S \
             guest/libos/arch/x86_64_isr.S guest/libos/arch/x86_64_boot.S \
             guest/libos/arch/x86_64_linuxsys.S guest/libos/arch/x86_64_fault.S \
-            guest/libos/arch/x86_64_vmspace.c
+            guest/libos/arch/x86_64_vmspace.c guest/libos/arch/x86_64_uaccess.S
         GUEST_CC = $(CC)
         GUEST_TEXT = 0x100000
     endif
@@ -106,7 +106,7 @@ else
         GUEST = libos.elf
         LIBOS_ARCH = guest/libos/arch/arm64.c guest/libos/arch/arm64_ctx.S \
             guest/libos/arch/arm64_boot.S guest/libos/arch/arm64_linuxsys.S \
-            guest/libos/arch/arm64_vmspace.c
+            guest/libos/arch/arm64_vmspace.c guest/libos/arch/arm64_uaccess.S
         # Inline atomics, not the libgcc outline helpers (absent, -nostdlib).
         GUEST_CFLAGS += -mno-outline-atomics
         GUEST_CC = $(CC)
@@ -164,6 +164,7 @@ endif
 
 LIBOS_SRC_COMMON = guest/libos/main.c guest/libos/mem.c guest/libos/task.c \
     guest/libos/boot.c guest/libos/p9.c guest/libos/elfload.c \
+    guest/libos/vmrange.c guest/libos/vm_fault.c guest/libos/kprobe.c \
     guest/libos/ns.c guest/libos/net.c \
     guest/libos/string.c guest/libos/fmt.c \
     guest/libos/print.c guest/libos/random.c \
@@ -187,7 +188,11 @@ build/fmtfloat.o: guest/libos/fmtfloat.c guest/libos/fmtfloat.h | build
 	$(GUEST_CC) $(GUEST_FP_CFLAGS) -Iguest/libos -c -o $@ $<
 
 libos.elf: $(LIBOS_SRC) $(LIBOS_FP_OBJ)
-	$(GUEST_CC) $(GUEST_CFLAGS) -Iguest/libos -Wl,-Ttext=$(GUEST_TEXT) -o $@ $(LIBOS_SRC) $(LIBOS_FP_OBJ)
+	$(GUEST_CC) $(GUEST_CFLAGS) -Iguest/libos -Wl,-Ttext=$(GUEST_TEXT) \
+	    '-Wl,--defsym,__ktext_start=ADDR(.text)' \
+	    '-Wl,--defsym,__ktext_end=ADDR(.rodata)+SIZEOF(.rodata)' \
+	    '-Wl,--defsym,__kdata_start=ADDR(.data)' \
+	    -o $@ $(LIBOS_SRC) $(LIBOS_FP_OBJ)
 
 # Build a test bundle depot from example/bundle/ using castool, then run with
 # JOTUN_BUNDLE=bundle-depot ./jotun libos.elf. castool is built from the
@@ -253,10 +258,10 @@ AFLAGS_aarch64 := -mno-outline-atomics
 ASRC_x86_64  := guest/libos/arch/x86_64.c guest/libos/arch/x86_64_ctx.S \
     guest/libos/arch/x86_64_isr.S guest/libos/arch/x86_64_boot.S \
     guest/libos/arch/x86_64_linuxsys.S guest/libos/arch/x86_64_fault.S \
-            guest/libos/arch/x86_64_vmspace.c
+            guest/libos/arch/x86_64_vmspace.c guest/libos/arch/x86_64_uaccess.S
 ASRC_aarch64 := guest/libos/arch/arm64.c guest/libos/arch/arm64_ctx.S \
     guest/libos/arch/arm64_boot.S guest/libos/arch/arm64_linuxsys.S \
-    guest/libos/arch/arm64_vmspace.c
+    guest/libos/arch/arm64_vmspace.c guest/libos/arch/arm64_uaccess.S
 
 # Generate the cross-build rule for one arch: the kernel (libos) under
 # build/img/<arch>/. Used only for arches other than this host's.
@@ -266,8 +271,11 @@ build/img/$(1):
 build/img/$(1)/fmtfloat.o: guest/libos/fmtfloat.c guest/libos/fmtfloat.h | build/img/$(1)
 	$(2) $$(GUEST_BASE_FP) $(4) -Iguest/libos -c -o $$@ $$<
 build/img/$(1)/kernel: $$(LIBOS_SRC_COMMON) $(5) build/img/$(1)/fmtfloat.o | build/img/$(1)
-	$(2) $$(GUEST_BASE) $(4) -Iguest/libos -Wl,-Ttext=$(3) -o $$@ \
-	    $$(LIBOS_SRC_COMMON) $(5) build/img/$(1)/fmtfloat.o
+	$(2) $$(GUEST_BASE) $(4) -Iguest/libos -Wl,-Ttext=$(3) \
+	    '-Wl,--defsym,__ktext_start=ADDR(.text)' \
+	    '-Wl,--defsym,__ktext_end=ADDR(.rodata)+SIZEOF(.rodata)' \
+	    '-Wl,--defsym,__kdata_start=ADDR(.data)' \
+	    -o $$@ $$(LIBOS_SRC_COMMON) $(5) build/img/$(1)/fmtfloat.o
 endef
 
 NONNATIVE_ARCHS := $(filter-out $(GUEST_ARCH),x86_64 aarch64)

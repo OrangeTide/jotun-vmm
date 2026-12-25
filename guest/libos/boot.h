@@ -82,6 +82,14 @@ const char *boot_user(uint32_t *len);
  * "debug" or "jotun.debug", or guest env contains "JOTUN_DEBUG=1"). */
 int boot_debug(void);
 
+/* Nonzero when the cmdline asks the boot to refuse any cpu lacking a kernel
+ * isolation guarantee (kprot.h): the token kprot=require. */
+int boot_kprot_require(void);
+
+/* Nonzero when the cmdline asks for the kprot boot self-test (kprobe.c):
+ * the token kprot.test. */
+int boot_kprot_test(void);
+
 /* Copy the host's 32-byte entropy seed into out and zero the field in the
  * boot block, so no guest process can read it afterwards. Returns 0 on
  * success, -1 when the block is absent or the seed is all zero (the host

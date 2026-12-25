@@ -4,6 +4,7 @@
 #include "arch.h"
 #include "mem.h"
 #include "string.h"
+#include "uaccess.h"
 
 /* Physical frame allocator: a free list whose link lives in each free frame,
  * reached through phys_to_virt. */
@@ -13,10 +14,6 @@ static int      physmap_on;             /* phys_to_virt uses the physmap once se
 
 /* The address space the page-fault handler maps into (the running process). */
 vmspace_t cur_vmspace;
-
-/* The stack guard band pf_handle refuses to back; see vmspace.h. Disabled until
- * the Linux-compat loader sets it. */
-uint64_t pf_guard_lo, pf_guard_hi;
 
 /* The demand-grown kernel heap window (see the header). One shared page
  * directory maps it in every address space; kheap_top is the next unmapped
@@ -84,6 +81,43 @@ pte_frame(uint64_t e)
     return e & 0x000FFFFFFFFFF000ULL;
 }
 
+extern uint8_t x86_nx;                  /* set by arch_cpu_harden */
+
+/* Entry bits for a kernel page (2 MiB block if block, else a 4 KiB PT entry)
+ * with a PROT_* set: supervisor-only, writable only if asked, and
+ * non-executable (NX) unless asked. Text is therefore read-only under
+ * CR0.WP, and every data mapping -- heap band, stacks, physmap, heap window
+ * -- cannot be executed, where the cpu has NX. */
+static uint64_t
+kern_flags(int prot, int block)
+{
+    uint64_t f = VM_P | (block ? VM_PS : 0);
+
+    if (prot & PROT_WRITE)
+        f |= VM_W;
+    if (x86_nx && !(prot & PROT_EXEC))
+        f |= VM_NX;
+    return f;
+}
+
+/* The linker's section bounds (Makefile --defsym). The page holding the first
+ * data byte is data even if read-only bytes share it. */
+extern char __ktext_start[], __ktext_end[], __kdata_start[];
+
+static int
+kernel_page_prot(uint64_t va)
+{
+    uint64_t t0 = (uint64_t)(uintptr_t)__ktext_start & ~(VM_PAGE - 1);
+    uint64_t t1 = ((uint64_t)(uintptr_t)__ktext_end + VM_PAGE - 1) &
+                  ~(VM_PAGE - 1);
+    uint64_t d0 = (uint64_t)(uintptr_t)__kdata_start & ~(VM_PAGE - 1);
+
+    if (d0 < t1)
+        t1 = d0;
+    return va >= t0 && va < t1 ? PROT_READ | PROT_EXEC
+                               : PROT_READ | PROT_WRITE;
+}
+
 vmspace_t
 vmspace_new(void)
 {
@@ -95,7 +129,7 @@ vmspace_new(void)
      * heap window (pdpt[8]) is a shared directory installed below. */
     uint64_t pml4 = phys_alloc();
     uint64_t pdpt = phys_alloc();
-    uint64_t pd_user[4], pd_phys[4];
+    uint64_t pd_user[4], pd_phys[4], pt_lo[2], pt_phys[2];
     int ok = pml4 && pdpt;
 
     for (int i = 0; i < 4; i++) {
@@ -103,9 +137,18 @@ vmspace_new(void)
         pd_phys[i] = phys_alloc();
         ok = ok && pd_user[i] && pd_phys[i];
     }
+    /* Page tables splitting the kernel image's first 4 MiB into 4 KiB pages,
+     * so text can be read-only and data non-executable (see below): one pair
+     * for the identity map, one for the physmap's first 4 MiB. */
+    for (int i = 0; i < 2; i++) {
+        pt_lo[i] = phys_alloc();
+        pt_phys[i] = phys_alloc();
+        ok = ok && pt_lo[i] && pt_phys[i];
+    }
     if (!ok) {
         phys_free(pml4); phys_free(pdpt);
         for (int i = 0; i < 4; i++) { phys_free(pd_user[i]); phys_free(pd_phys[i]); }
+        for (int i = 0; i < 2; i++) { phys_free(pt_lo[i]); phys_free(pt_phys[i]); }
         return 0;
     }
 
@@ -117,31 +160,51 @@ vmspace_new(void)
     if (kheap_pd)
         tbl(pdpt)[VM_KHEAP_VA >> 30] = kheap_pd | VM_P | VM_W;   /* [8 GiB, ...) */
 
-    /* Identity-map every 2 MiB block of [0, 4 GiB) that is outside the user
-     * window but backing something the kernel reaches under any CR3: the kernel
-     * image and page tables below VM_USER_LO, and above the window the kernel
-     * heap band, the vcpu stacks, and the unbacked device MMIO band (present but
-     * faulting out as an MMIO exit on access). [VM_USER_LO, VM_USER_HI) is left
-     * unmapped for per-process demand paging. The device band carries no user
-     * bit, so user code cannot reach it even though its PDPT slot allows user. */
+    /* The kernel image's own blocks ([0, VM_USER_LO), two of them) are not
+     * 2 MiB blocks but page tables of 4 KiB pages, split between text
+     * (read-only, executable) and data (read-write, non-executable). The
+     * pages below .text (boot block, ELF headers) are data. */
+    for (int b = 0; b < 2; b++) {
+        uint64_t base = (uint64_t)b << 21;
+        uint64_t *pt = tbl(pt_lo[b]);
+        tbl(pd_user[0])[(base >> 21) & 0x1FF] = pt_lo[b] | VM_P | VM_W;
+        for (uint64_t va = base; va < base + 0x200000ULL; va += VM_PAGE)
+            pt[(va >> 12) & 0x1FF] = va | kern_flags(kernel_page_prot(va), 0);
+    }
+    /* The remaining identity blocks outside the user window -- the heap band,
+     * vcpu stacks and the unbacked device band above it -- stay 2 MiB blocks,
+     * now non-executable data. [VM_USER_LO, VM_USER_HI) is left unmapped for
+     * per-process demand paging. */
     for (int g = 0; g < 4; g++) {
         uint64_t *pd = tbl(pd_user[g]);
-        for (uint64_t i = 0; i < 512; i++) {
-            uint64_t base = ((uint64_t)g << 30) + (i << 21);
-            if (base < VM_USER_LO || (base >= VM_USER_HI && base < VM_DEV_HI))
-                pd[i] = base | VM_P | VM_W | VM_PS;
+        for (int i = 0; i < 512; i++) {
+            uint64_t base = ((uint64_t)g << 30) + (uint64_t)i * 0x200000ULL;
+            if (base >= VM_USER_HI && base < VM_DEV_HI)
+                pd[i] = base | kern_flags(PROT_READ | PROT_WRITE, 1);
         }
     }
 
     /* physmap: all of backed RAM as 2 MiB pages at VM_PHYSMAP, so the kernel
      * reaches any frame by physical address regardless of the active CR3. 3.5 GiB
-     * fills pd_phys[0..2] whole and the first 256 entries of pd_phys[3]. */
+     * fills pd_phys[0..2] whole and the first 256 entries of pd_phys[3]. The
+     * first 4 MiB is split into 4 KiB page tables instead, as in the identity
+     * above but with execute stripped -- nothing runs through the physmap --
+     * so kernel text is read-only through the physmap too and no alias of it
+     * is writable. */
+    for (int b = 0; b < 2; b++) {
+        uint64_t base = (uint64_t)b << 21;
+        uint64_t *pt = tbl(pt_phys[b]);
+        tbl(pd_phys[0])[(base >> 21) & 0x1FF] = pt_phys[b] | VM_P | VM_W;
+        for (uint64_t va = base; va < base + 0x200000ULL; va += VM_PAGE)
+            pt[(va >> 12) & 0x1FF] =
+                va | kern_flags(kernel_page_prot(va) & ~PROT_EXEC, 0);
+    }
     for (int g = 0; g < 4; g++) {
         uint64_t *pp = tbl(pd_phys[g]);
         for (uint64_t i = 0; i < 512; i++) {
             uint64_t gpa = ((uint64_t)g << 30) + (i << 21);
-            if (gpa < VM_RAM_SIZE)
-                pp[i] = gpa | VM_P | VM_W | VM_PS;
+            if (gpa < VM_RAM_SIZE && !(g == 0 && i < 2))
+                pp[i] = gpa | kern_flags(PROT_READ | PROT_WRITE, 1);
         }
     }
 
@@ -181,16 +244,61 @@ walk_user(vmspace_t as, uint64_t vaddr, int create)
     return &pt[(vaddr >> 12) & 0x1FF];
 }
 
-int
-vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, uint64_t flags)
+/* A user page's entry holds a frame if either bit is set. */
+#define VM_HELD (VM_P | VM_NONE)
+
+/* Entry bits for a PROT_* set. Write or execute implies read. */
+static uint64_t
+user_flags(int prot)
+{
+    if (!prot)
+        return VM_NONE;
+    return VM_P | VM_U | (prot & PROT_WRITE ? VM_W : 0) |
+           (x86_nx && !(prot & PROT_EXEC) ? VM_NX : 0);
+}
+
+static int
+map_flags(vmspace_t as, uint64_t vaddr, uint64_t frame, uint64_t flags)
 {
     if (vaddr < VM_USER_LO || vaddr >= VM_USER_HI)
         return -1;
     uint64_t *e = walk_user(as, vaddr, 1);
     if (!e)
         return -1;
-    *e = (frame & ~0xFFFULL) | (flags & 0xFFFULL) | VM_P;
+    *e = pte_frame(frame) | flags;
     return 0;
+}
+
+int
+vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, int prot)
+{
+    return map_flags(as, vaddr, frame, user_flags(prot));
+}
+
+/* The last PML4 entry covers addresses nothing uses. It holds the range table's
+ * address, which is even and so reads as not present. */
+struct vranges *
+vmspace_ranges(vmspace_t as)
+{
+    return as ? (struct vranges *)(uintptr_t)tbl(as)[511] : NULL;
+}
+
+void
+vmspace_set_ranges(vmspace_t as, struct vranges *t)
+{
+    tbl(as)[511] = (uint64_t)(uintptr_t)t;
+}
+
+void
+vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot)
+{
+    for (uint64_t va = lo; va < hi; va += VM_PAGE) {
+        uint64_t *e = walk_user(as, va, 0);
+        if (!e || !(*e & VM_HELD))
+            continue;
+        *e = pte_frame(*e) | user_flags(prot);
+        __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+    }
 }
 
 uint64_t
@@ -199,7 +307,7 @@ vmspace_lookup(vmspace_t as, uint64_t vaddr)
     if (vaddr < VM_USER_LO || vaddr >= VM_USER_HI)
         return 0;
     uint64_t *e = walk_user(as, vaddr, 0);
-    if (!e || !(*e & VM_P))
+    if (!e || !(*e & VM_HELD))
         return 0;
     return pte_frame(*e);
 }
@@ -241,7 +349,7 @@ kheap_map_page(uint64_t va)
     if (!f)
         return -1;
     uint64_t *pt = tbl(pte_frame(e));
-    pt[(va >> 12) & 0x1FF] = f | VM_P | VM_W;
+    pt[(va >> 12) & 0x1FF] = f | kern_flags(PROT_READ | PROT_WRITE, 0);
     return 0;
 }
 
@@ -302,25 +410,33 @@ kheap_init(void)
  * the running process's user window is demand-paged: allocate a zeroed frame,
  * map it, and report success so the instruction retries. Anything else is
  * fatal and reported by the caller. */
-int
-pf_handle(uint64_t cr2, uint64_t err)
+void
+vmspace_fault_tlb(uint64_t va)
 {
-    if (!cur_vmspace || (err & VM_P))           /* protection fault: not ours */
-        return 0;
-    if (cr2 < VM_USER_LO || cr2 >= VM_USER_HI)
-        return 0;
-    if (cr2 >= pf_guard_lo && cr2 < pf_guard_hi) /* stack guard: a fault here is overflow */
-        return 0;
+    __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+}
 
-    uint64_t f = phys_alloc();
-    if (!f)
-        return 0;
-    if (vmspace_map(cur_vmspace, cr2 & ~0xFFFULL, f, VM_W | VM_U) != 0) {
-        phys_free(f);
-        return 0;
-    }
-    __asm__ volatile ("invlpg (%0)" : : "r"(cr2) : "memory");
-    return 1;
+/* Copy the frame at ksrc into the kernel page kdst. The user VA is not used:
+ * SMAP bars ring 0 there, and the physmap reaches the same frame as a kernel
+ * address. */
+void
+arch_user_copy_page(void *kdst, uint64_t usrc, const void *ksrc)
+{
+    (void)usrc;
+    memcpy(kdst, ksrc, VM_PAGE);
+}
+
+#define PF_FETCH 0x10ULL            /* error code: an instruction fetch (with NX) */
+
+/* Decode a page fault into the shared fault policy (vm_fault.c). */
+int
+pf_handle(uint64_t cr2, uint64_t err, uint64_t rip)
+{
+    struct vmfault f = { cr2, rip,
+                         err & PF_FETCH ? PROT_EXEC
+                         : err & VM_W ? PROT_WRITE : 0,
+                         (err & VM_U) != 0, (err & VM_P) != 0, 0, VMF_FATAL };
+    return vm_fault(&f);
 }
 
 int
@@ -329,7 +445,7 @@ vmspace_unmap(vmspace_t as, uint64_t vaddr)
     if (vaddr < VM_USER_LO || vaddr >= VM_USER_HI)
         return 0;
     uint64_t *e = walk_user(as, vaddr, 0);
-    if (!e || !(*e & VM_P))
+    if (!e || !(*e & VM_HELD))
         return 0;
     phys_free(pte_frame(*e));
     *e = 0;
@@ -353,7 +469,7 @@ user_walk(vmspace_t as, void (*fn)(uint64_t, uint64_t *, void *), void *arg)
             continue;
         uint64_t *pt = tbl(pte_frame(e));
         for (uint64_t pti = 0; pti < 512; pti++) {
-            if (pt[pti] & VM_P) {
+            if (pt[pti] & VM_HELD) {
                 uint64_t va = base | (pti << 12);
                 fn(va, &pt[pti], arg);
             }
@@ -375,18 +491,28 @@ vmspace_destroy(vmspace_t as)
 {
     if (!as)
         return;
+    vr_free(vmspace_ranges(as));
     user_walk(as, free_one, NULL);
 
-    /* Free the per-process user-window page tables across both directories, then
-     * the directories themselves and the top-level tables. The shared kernel
-     * 2 MiB mappings own no per-process frames, and the heap window directory
-     * (pdpt[8]) is shared, so it is not freed here. */
+    /* Free the per-process page tables, from 0 to take in the two that split the
+     * kernel image as well as the user window's, then the directories themselves
+     * and the top-level tables. The shared kernel 2 MiB mappings own no
+     * per-process frames, and the heap window directory (pdpt[8]) is shared, so
+     * it is not freed here. */
     uint64_t *pdpt = tbl(pte_frame(tbl(as)[0]));
-    for (uint64_t base = VM_USER_LO; base < VM_USER_HI; base += 0x200000ULL) {
+    for (uint64_t base = 0; base < VM_USER_HI; base += 0x200000ULL) {
         uint64_t *pd = tbl(pte_frame(pdpt[(base >> 30) & 0x1FF]));
         uint64_t pdi = (base >> 21) & 0x1FF;
         if ((pd[pdi] & VM_P) && !(pd[pdi] & VM_PS))
             phys_free(pte_frame(pd[pdi]));
+    }
+    /* The physmap page tables splitting the kernel image -- the only
+     * non-block entries in the physmap directories. */
+    for (int g = 0; g < 4; g++) {
+        uint64_t *pp = tbl(pte_frame(pdpt[4 + g]));
+        for (int i = 0; i < 512; i++)
+            if ((pp[i] & VM_P) && !(pp[i] & VM_PS))
+                phys_free(pte_frame(pp[i]));
     }
     for (int g = 0; g < 4; g++) {
         phys_free(pte_frame(pdpt[g]));      /* pd_user[g]: [g GiB, g+1 GiB) */
@@ -413,8 +539,8 @@ clone_one(uint64_t va, uint64_t *e, void *arg)
         c->failed = 1;
         return;
     }
-    memcpy(phys_to_virt(nf), phys_to_virt(pte_frame(*e)), VM_PAGE);
-    if (vmspace_map(c->dst, va, nf, *e & 0xFFFULL) != 0)
+    arch_user_copy_page(phys_to_virt(nf), va, phys_to_virt(pte_frame(*e)));
+    if (map_flags(c->dst, va, nf, *e & (0xFFFULL | VM_NX)) != 0)
         c->failed = 1;
 }
 
@@ -426,6 +552,12 @@ vmspace_clone(vmspace_t src)
     if (!c.dst)
         return 0;
     user_walk(src, clone_one, &c);
+    struct vranges *t = vmspace_ranges(src);
+    if (t && !c.failed) {
+        t = vr_clone(t);
+        vmspace_set_ranges(c.dst, t);
+        c.failed = !t;
+    }
     if (c.failed) {
         vmspace_destroy(c.dst);
         return 0;

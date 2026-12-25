@@ -280,6 +280,20 @@ has_token(const char *s, uint32_t len, const char *tok)
 }
 
 int
+boot_kprot_require(void)
+{
+    return cmdline && cmdline_len &&
+           has_token(cmdline, cmdline_len, "kprot=require");
+}
+
+int
+boot_kprot_test(void)
+{
+    return cmdline && cmdline_len &&
+           has_token(cmdline, cmdline_len, "kprot.test");
+}
+
+int
 boot_debug(void)
 {
     if (cmdline && cmdline_len &&

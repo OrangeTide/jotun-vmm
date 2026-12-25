@@ -15,7 +15,8 @@
  *   [VM_KHEAP_HI, RAM top)   vcpu stacks: identity, shared
  *   [VM_DEV_LO, VM_DEV_HI)   the device MMIO band: identity, shared, unbacked
  *   [4 GiB, 4 GiB + RAM)     physmap: all RAM, so the kernel can reach any
- *                            frame by physical address regardless of CR3
+ *                            frame by physical address regardless of CR3; its
+ *                            first 4 MiB is split so kernel text is read-only there too
  *   [VM_KHEAP_VA, ...)       the kernel heap growth window: shared, demand-grown
  *
  * The kernel heap starts in the bootstrap band above the user window, not in
@@ -36,6 +37,9 @@
  * is x86-64 only. */
 #ifndef X86_64_VMSPACE_H
 #define X86_64_VMSPACE_H
+
+#include "vmrange.h"
+#include "vmfault.h"
 
 #include <stdint.h>
 
@@ -65,6 +69,10 @@
 #define VM_W   0x2ULL                       /* writable */
 #define VM_U   0x4ULL                       /* user-accessible */
 #define VM_PS  0x80ULL                      /* 2 MiB page (in a PD entry) */
+#define VM_NONE 0x200ULL                    /* software: a PROT_NONE page. It keeps
+                                             * its frame but is not present, since
+                                             * ring 0 could still reach it */
+#define VM_NX  (1ULL << 63)                 /* no execute (needs EFER.NXE) */
 
 typedef uint64_t vmspace_t;                 /* physical address of the PML4 */
 
@@ -72,13 +80,18 @@ typedef uint64_t vmspace_t;                 /* physical address of the PML4 */
  * and consulted by the page-fault handler. */
 extern vmspace_t cur_vmspace;
 
-/* A guard band in the user window that pf_handle refuses to demand-page: a
- * fault in [pf_guard_lo, pf_guard_hi) is reported fatal instead of being backed
- * with a fresh frame. The Linux-compat loader sets it to the gap just below the
- * user stack, so a stack overflow past the reservation faults cleanly rather
- * than silently growing into the mmap arena. lo == hi (the default) disables it. */
-extern uint64_t pf_guard_lo;
-extern uint64_t pf_guard_hi;
+/* The range table of as (vmrange.h), which says what pf_handle may back and with
+ * what protection. NULL for the kernel's own space. vmspace_clone copies it and
+ * vmspace_destroy frees it. */
+struct vranges *vmspace_ranges(vmspace_t as);
+void vmspace_set_ranges(vmspace_t as, struct vranges *t);
+
+/* Give the pages already present in [lo, hi) of the running space this PROT_*
+ * set, on every cpu. The caller has changed the range table first. */
+void vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot);
+
+/* Make a page vm_fault just mapped visible to the faulting cpu. */
+void vmspace_fault_tlb(uint64_t va);
 
 /* Thread the physical frames in [lo, hi) onto the free list. Called once. */
 void phys_init(uint64_t lo, uint64_t hi);
@@ -98,9 +111,9 @@ void *phys_to_virt(uint64_t p);
  * empty user window. Returns the PML4 physical address, or 0 on failure. */
 vmspace_t vmspace_new(void);
 
-/* Map one 4 KiB user-window page to frame with the given flags (VM_P|VM_W|..).
+/* Map one 4 KiB user-window page to frame with a PROT_* set.
  * Allocates intermediate tables as needed. Returns 0 or -1. */
-int vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, uint64_t flags);
+int vmspace_map(vmspace_t as, uint64_t vaddr, uint64_t frame, int prot);
 
 /* The frame backing vaddr in as, or 0 if unmapped. */
 uint64_t vmspace_lookup(vmspace_t as, uint64_t vaddr);
@@ -126,5 +139,8 @@ void vmspace_destroy(vmspace_t as);
  * allocating a new frame for each and copying its contents. Returns the new
  * PML4, or 0 on failure. Used by fork. */
 vmspace_t vmspace_clone(vmspace_t src);
+
+/* The page-fault handler's C half (called from pf_isr). */
+int pf_handle(uint64_t cr2, uint64_t err, uint64_t rip);
 
 #endif /* X86_64_VMSPACE_H */
