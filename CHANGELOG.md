@@ -3,6 +3,16 @@
 Notable changes to Jotun. The version is the single line in `version.mk`; each
 release is tagged `v<version>`.
 
+## Unreleased
+
+### Changed
+
+- `make linux-smoke` now honors a `SMOKE_USER` variable, so the smoke suite can
+  run the guest init program as a non-root user (for example
+  `SMOKE_USER=1000:1000`) instead of always as root. The manifest parser and
+  `tools/battery.sh` already expected this; the `linux-smoke` rule had ignored
+  the variable, so battery's uid-1000 pass silently still ran as root.
+
 ## 0.35.1
 
 Docs only. Brought the design and roadmap docs in line with the
