@@ -1,21 +1,27 @@
-# Jotun: a hypervisor-hosted unikernel sandbox
+# Jotun: a hypervisor-hosted Linux-compatible sandbox
 
-Status: design. Nothing here is implemented yet. The current repository is the
-small hypervisor abstraction (KVM and Hypervisor.framework) that this design
-builds on.
+Status: largely implemented, and diverged from this original design in places.
+Where it has, the text says so and points to the doc that records the current
+behaviour, notably `guest-security.md` for the isolation model. The repository
+builds on a small hypervisor abstraction (KVM and Hypervisor.framework).
 
 ## 1. Goal
 
-Run a single application, linked against a small library OS, as a sandboxed
-guest on the native hypervisor (KVM on Linux, Hypervisor.framework on macOS).
-The guest gets substantial isolation from the host because the virtual machine
-boundary is the security boundary. The application can spawn a few
-subprocesses like a Unix shell and can run threads across one or more
-processors with preemptive scheduling. The host provides filesystem access
-over 9P and limited networking controlled like a container.
+Run a sandboxed guest on the native hypervisor (KVM on Linux,
+Hypervisor.framework on macOS): a small kernel derived from a library OS core
+(section 6) plus a userland. The guest gets substantial isolation from the host
+because the virtual machine boundary is the security boundary. The guest runs
+multiple processes, with threads across one or more processors and preemptive
+scheduling. The host provides filesystem access over 9P and limited networking
+controlled like a container.
 
-This is closer to "a tiny Plan 9 style Unix running as one VM" than to a
-classic single-task unikernel. The multi-process model is wanted, not avoided.
+This began as a library OS linked with one application, in the manner of a
+unikernel. It has since grown a Linux-compatible process model: per-process
+address spaces, a user and kernel privilege split, and the ability to run
+unmodified Linux binaries from a distro userland (section 3, and
+`linux-compat-bringup.md`). It is now closer to a tiny Linux-ABI-compatible
+kernel running as one hardware-isolated VM than to a single-task unikernel. The
+multi-process model is wanted, not avoided.
 
 ## 2. Naming
 
@@ -29,23 +35,30 @@ No further code names for the roles; "host" and "guest" are used throughout.
 
 ## 3. Trust and isolation model
 
-- The untrusted thing is the guest. The trusted thing is the host.
-- The VM is the entire security boundary. Everything inside one guest is a
-  single trust domain.
-- The guest runs with no MMU. Processes inside a guest share one flat address
-  space and have identical full access and permissions. Separate processes are
-  a portability and programming convenience, not a security mechanism. A bug in
-  one process can corrupt another, and that is acceptable because they are the
-  same application's trust domain.
-- Because of this, there is no in-guest capability system, no user and
-  supervisor split, and no page tables used for isolation. All of that
-  machinery would only earn its keep if the guest had to isolate mutually
-  distrusting parties, which it does not. (x86-64 long mode requires a trivial
-  identity-mapped page table, which performs no translation; arm64 runs with
-  the MMU off. Guests are 64-bit; 32-bit guests are not supported.)
-- If mutually distrusting tasks are ever needed, the answer is a second guest,
-  not an MMU inside one guest. The arch layer should be written so stage-1
-  paging could be added later, but it is out of scope.
+- The untrusted thing is the guest. The trusted thing is the host. The virtual
+  machine boundary is the primary security boundary, and nothing inside a guest
+  weakens it.
+- Inside a guest there is now a second, weaker isolation layer. Each process
+  gets a private address space over shared kernel and device mappings, so
+  processes are isolated from one another, and guest users are isolated from
+  each other by Unix permissions. This is what lets a guest run an unmodified
+  multi-process Linux userland rather than one linked application.
+- The MMU is on. The guest runs real per-process page tables and switches the
+  active space on each context switch (CR3 on x86-64, TTBR0_EL1 on arm64). It
+  runs processes at the unprivileged level (ring 3 on x86-64, EL0 on arm64) with
+  kernel memory mapped supervisor-only, and the kernel reaches user memory only
+  through checked accessor paths. Which hardware guarantees each backend
+  enforces, and how they are tested, is the subject of `guest-security.md`.
+- This reverses the original design, which ran with no MMU, a single flat
+  address space, no privilege split, and no page tables used for isolation. That
+  model assumed one guest was always a single trust domain. The
+  Linux-compatible process model made ordinary Unix isolation worth its keep.
+- The in-guest isolation is ordinary Unix isolation, not a capability system.
+  Guest root can do anything inside the guest. Processes in one guest share a
+  kernel, and side channels and resource exhaustion are not addressed, so a
+  separate guest is still the stronger choice for mutually distrusting or
+  hostile workloads.
+- Guests are 64-bit; 32-bit guests are not supported.
 
 ## 4. Host and guest roles
 
@@ -110,13 +123,14 @@ Add:
 - Preemption driven by a para-virtual timer event, with a cross-processor event
   for wakeups and reschedule. JOS has neither SMP nor threads today.
 
-Drop:
+Initially dropped, later restored:
 
-- the user and supervisor privilege split, including the drop-to-user-mode path
-  and the user-stack-pointer juggling. In one trust domain this is dead weight.
-  Every task runs at the guest's single privilege level, EL1 on arm64 or ring 0
-  on x86-64, with its own stack. The timer still preempts; there is simply no
-  ring to cross.
+- The user and supervisor privilege split was dropped at first, on the
+  single-trust-domain assumption. Every task ran at the guest's single privilege
+  level (EL1 on arm64, ring 0 on x86-64) with its own stack, preempted by the
+  timer with no ring to cross. The Linux-compatible process model (section 3)
+  later restored the split: processes now run unprivileged with the kernel
+  mapped supervisor-only. See `guest-security.md`.
 
 ## 7. Services, namespace, and capability model
 
@@ -234,7 +248,7 @@ downloading only the objects it lacks and verifying each against its hash
 from a URL, and it is deferred to its own later milestone; the first cut uses a
 local packfile.
 
-The same bundle also carries the bootable unikernel ELF as one more object in
+The same bundle also carries the bootable guest kernel ELF as one more object in
 the tree, at the well-known path boot/kernel. The host lifts that image out to
 boot the guest, then serves the rest as the filesystem, so one signed object set
 packages the kernel and its filesystem together.
@@ -343,10 +357,12 @@ and removed in v0.34.0; jotun hosts Linux-like guests only.)
 
 - Whether the guest-to-host stubs are generated from an IDL or hand-written.
 
-Decisions already made: the project is named Jotun; no MMU and a single trust
-domain, with in-guest processes sharing full access as a convenience; Xen style
-event channels rather than emulated interrupt controllers; no in-guest privilege
-split.
+Decisions already made: the project is named Jotun; Xen style event channels
+rather than emulated interrupt controllers. The original no-MMU,
+single-trust-domain model, with in-guest processes sharing full access and no
+privilege split, has since been reversed: the guest runs with the MMU on,
+per-process address spaces and a user and kernel privilege split (section 3,
+`guest-security.md`).
 
 ## 11. Sources
 
