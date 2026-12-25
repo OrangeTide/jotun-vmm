@@ -13,7 +13,7 @@
 int
 main(void)
 {
-    const char *path = "usockeof.sock";
+    const char *path = "/tmp/usockeof.sock";
     int ls = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un a;
     memset(&a, 0, sizeof a);

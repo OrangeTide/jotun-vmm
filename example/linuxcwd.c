@@ -65,10 +65,11 @@ main(void)
     check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/") == 0,
           "getcwd starts at /");
 
+    check(chdir("/tmp") == 0, "chdir /tmp");
     check(mkdir("sub", 0755) == 0, "mkdir sub");
     check(chdir("sub") == 0, "chdir sub");
-    check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/sub") == 0,
-          "getcwd is /sub");
+    check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/tmp/sub") == 0,
+          "getcwd is /tmp/sub");
 
     /* A relative create lands under the cwd. */
     check(writefile("f.txt", "hi") == 0, "write f.txt (relative)");
@@ -78,17 +79,17 @@ main(void)
           "read ./f.txt");
 
     /* A nested directory under the cwd, reached and left with "..". */
-    check(mkdir("deep", 0755) == 0, "mkdir deep (under /sub)");
+    check(mkdir("deep", 0755) == 0, "mkdir deep (under /tmp/sub)");
     check(chdir("deep") == 0, "chdir deep");
-    check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/sub/deep") == 0,
-          "getcwd is /sub/deep");
+    check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/tmp/sub/deep") == 0,
+          "getcwd is /tmp/sub/deep");
     check(readfile("../f.txt", buf, sizeof buf) == 2 && strcmp(buf, "hi") == 0,
           "read ../f.txt");
     check(writefile("../g.txt", "yo") == 0, "write ../g.txt");
 
     check(chdir("..") == 0, "chdir ..");
-    check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/sub") == 0,
-          "getcwd back to /sub");
+    check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/tmp/sub") == 0,
+          "getcwd back to /tmp/sub");
     check(readfile("g.txt", buf, sizeof buf) == 2 && strcmp(buf, "yo") == 0,
           "read g.txt after chdir ..");
 
@@ -96,16 +97,16 @@ main(void)
     check(chdir("/") == 0, "chdir /");
     check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/") == 0,
           "getcwd back to /");
-    check(readfile("/sub/f.txt", buf, sizeof buf) == 2 && strcmp(buf, "hi") == 0,
-          "read /sub/f.txt (absolute)");
-    check(readfile("sub/f.txt", buf, sizeof buf) == 2 && strcmp(buf, "hi") == 0,
-          "read sub/f.txt (relative from root)");
+    check(readfile("/tmp/sub/f.txt", buf, sizeof buf) == 2 && strcmp(buf, "hi") == 0,
+          "read /tmp/sub/f.txt (absolute)");
+    check(readfile("tmp/sub/f.txt", buf, sizeof buf) == 2 && strcmp(buf, "hi") == 0,
+          "read tmp/sub/f.txt (relative from root)");
 
     /* chdir errors. */
     check(chdir("nope") < 0, "chdir nonexistent fails");
     check(getcwd(cwd, sizeof cwd) != NULL && strcmp(cwd, "/") == 0,
           "cwd unchanged after failed chdir");
-    check(chdir("/sub/f.txt") < 0, "chdir onto a file fails");
+    check(chdir("/tmp/sub/f.txt") < 0, "chdir onto a file fails");
 
     if (fails == 0)
         puts2("cwd test ok\n");

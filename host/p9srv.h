@@ -19,7 +19,9 @@
  * server treats handle as opaque and hands it back on later calls. */
 struct p9_node {
     int      is_dir;
-    uint32_t mode;                  /* permission bits, low 9 */
+    uint32_t mode;                  /* permission bits (07777) */
+    uint32_t uid;                   /* owner uid */
+    uint32_t gid;                   /* owner gid */
     uint64_t length;                /* file size, 0 for directories */
     uint64_t qid_path;              /* stable unique id for the qid */
     uint32_t mtime;                 /* modification time, Unix seconds (0 if none) */

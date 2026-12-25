@@ -66,9 +66,11 @@ blob_len(struct smolctx *c, const char *hash, uint64_t *out)
 /* A resolved place in the served tree. path has no leading slash, no "." or
  * "..", and no component that is a symlink; "" is the root. */
 struct loc {
-    char hash[CAS_HASH_HEX + 1];
-    int  mode;
-    char path[P9_HANDLE_MAX - CAS_HASH_HEX - 1];
+    char     hash[CAS_HASH_HEX + 1];
+    int      mode;
+    uint32_t uid;                   /* tree entry owner, as stored */
+    uint32_t gid;
+    char     path[P9_HANDLE_MAX - CAS_HASH_HEX - 1];
 };
 
 static int
@@ -82,6 +84,8 @@ loc_root(const struct smolctx *c, struct loc *l)
 {
     memcpy(l->hash, c->root, sizeof l->hash);
     l->mode = CAS_TREE_S_IFDIR | 0555;
+    l->uid = 0;
+    l->gid = 0;
     l->path[0] = '\0';
 }
 
@@ -94,6 +98,8 @@ loc_of(const struct p9_node *n, struct loc *l)
     memcpy(l->hash, n->handle, CAS_HASH_HEX);
     l->hash[CAS_HASH_HEX] = '\0';
     l->mode = n->is_dir ? CAS_TREE_S_IFDIR : CAS_TREE_S_IFREG;
+    l->uid = n->uid;
+    l->gid = n->gid;
     snprintf(l->path, sizeof l->path, "%s", n->handle + CAS_HASH_HEX + 1);
     return 0;
 }
@@ -113,6 +119,8 @@ loc_child(struct smolctx *c, struct loc *l, const char *name)
     snprintf(l->path + pl, sizeof l->path - pl, "%s%s", pl ? "/" : "", name);
     memcpy(l->hash, e.hash, sizeof l->hash);
     l->mode = e.mode;
+    l->uid = (uint32_t)e.uid;
+    l->gid = (uint32_t)e.gid;
     return 0;
 }
 
@@ -264,7 +272,9 @@ fill_node(struct smolctx *c, struct p9_node *n, const char *name,
 {
     memset(n, 0, sizeof *n);
     n->is_dir = is_type(l->mode, CAS_TREE_S_IFDIR);
-    n->mode = (uint32_t)(l->mode & 0777);
+    n->mode = (uint32_t)(l->mode & 07777);
+    n->uid = l->uid;
+    n->gid = l->gid;
     n->qid_path = qid_of(l->hash);
     snprintf(n->handle, sizeof n->handle, "%s/%s", l->hash, l->path);
     strncpy(n->name, name, sizeof n->name - 1);
@@ -331,7 +341,7 @@ sv_list(void *vctx, const struct p9_node *dir, p9_emit_fn emit, void *ectx)
         memset(&ent, 0, sizeof ent);
         strncpy(ent.name, e->name, sizeof ent.name - 1);
         ent.is_dir = is_type(e->mode, CAS_TREE_S_IFDIR);
-        ent.mode = (uint32_t)(e->mode & 0777);
+        ent.mode = (uint32_t)(e->mode & 07777);
         ent.qid_path = qid_of(e->hash);
         entry_info(c, e->mode, e->hash, &ent.ftype, &ent.rdev, &ent.length);
         if (emit(ectx, &ent) != 0)

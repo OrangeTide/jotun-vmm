@@ -82,7 +82,7 @@ main(int argc, char **argv)
           "getrandom rejects unknown flags");
 
     /* /dev/urandom and /dev/random draw from the same generator. */
-    int fd = open("/dev/urandom", O_RDONLY);
+    int fd = open("/dev/urandom", O_RDWR);
     check(fd >= 0 && read(fd, a, sizeof a) == (ssize_t)sizeof a &&
               !lcg_relation(a, sizeof a),
           "/dev/urandom reads random bytes");

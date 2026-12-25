@@ -94,7 +94,8 @@ main(int argc, char **argv)
     check(chmod(f, 0600) == -1 && errno == ENOENT, "a missing file is ENOENT");
     errno = 0;
     check(fchmod(99, 0600) == -1 && errno == EBADF, "a bad descriptor is EBADF");
-    check(chmod("/dev/null", 0666) == 0, "chmod that changes nothing succeeds");
+    check((chmod("/dev/null", 0666) == 0) == (geteuid() == 0),
+          "chmod that changes nothing succeeds, for root");
 
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     strcpy(a.sun_path, "/tmp/cm.sock");

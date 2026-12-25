@@ -1,17 +1,18 @@
 /* arm64_linuxsys.S : the SVC trap, abort handling, and user entry for the Linux
  * guest on AArch64. The x86-64 counterpart is arch/x86_64_linuxsys.S.
  *
- * The Linux process runs at EL1t (EL1 with SPSel=0, so it uses SP_EL0 as its
- * stack), the same exception level as the libOS; there is no privilege boundary.
- * Because the app runs with SPSel=0, any exception switches the CPU to SP_EL1,
+ * The Linux process runs at EL0t (unprivileged, using SP_EL0 as its stack);
+ * the libOS runs at EL1h (privileged, using SP_EL1). Any exception from user
+ * mode takes the Lower EL AArch64 vectors (0x400..0x580) and switches to SP_EL1,
  * which linux_jump/linux_resume point at the process's private handler stack.
  * So a fault taken on a bad user stack still has a good stack to run on, the way
  * the x86 side uses an IST.
  *
- * A synchronous exception from the app (vector offset 0x000) is either an SVC
- * (ESR_EL1.EC == 0x15), dispatched as a syscall, or a translation fault, demand
- * -mapped by pf_handle. A synchronous exception from the kernel (offset 0x200)
- * is a fault the kernel took reaching user memory, also sent to pf_handle.
+ * A synchronous exception from the app (vector offset 0x400) is either an SVC
+ * (ESR_EL1.EC == 0x15), dispatched as a syscall, or a data/instruction abort,
+ * handled by pf_handle (demand-mapping user pages or delivering SIGSEGV on a
+ * kernel-only/unmapped fault). A synchronous exception from the kernel (offset
+ * 0x200) is a fault the kernel took reaching user memory, also sent to pf_handle.
  *
  * Several processes run as cooperatively scheduled libOS tasks, so the SVC path
  * saves the full user register set into the running process's trapframe (so a
@@ -40,23 +41,22 @@
 
 /****************************************************************
  * Exception vector table (VBAR_EL1). Sixteen entries of 0x80 bytes:
- * four groups of four (sync, IRQ, FIQ, SError). The app runs at EL1t,
- * so its exceptions use the "current EL with SP_EL0" group (0x000);
+ * four groups of four (sync, IRQ, FIQ, SError). The app runs at EL0t,
+ * so its exceptions use the "lower EL, AArch64" group (0x400);
  * kernel faults use "current EL with SP_ELx" (0x200).
  ****************************************************************/
     .balign 0x800
     .global arm64_vectors
 arm64_vectors:
-    /* Current EL with SP_EL0 (the app, running EL1t). */
+    /* Current EL with SP_EL0 (unused; kernel uses SP_EL1). */
     .balign 0x80
-    b   el1t_sync               /* 0x000 synchronous: SVC or fault */
+    b   serror_entry            /* 0x000 */
     .balign 0x80
-    b   el1t_irq                /* 0x080 IRQ: a preemption tick in user code */
+    b   serror_entry            /* 0x080 */
     .balign 0x80
-    b   el1t_irq                /* 0x100 FIQ: KVM's vGICv2 signals the group-0
-                                   preemption SPI as an FIQ, so take it here too */
+    b   serror_entry            /* 0x100 */
     .balign 0x80
-    b   serror_entry            /* 0x180 SError */
+    b   serror_entry            /* 0x180 */
 
     /* Current EL with SP_ELx (the kernel, running EL1h). */
     .balign 0x80
@@ -68,15 +68,16 @@ arm64_vectors:
     .balign 0x80
     b   serror_entry            /* 0x380 SError */
 
-    /* Lower EL, AArch64 (no EL0 in use). */
+    /* Lower EL, AArch64 (the app, running EL0t). */
     .balign 0x80
-    b   hang                    /* 0x400 */
+    b   el0_sync                /* 0x400 synchronous: SVC or fault */
     .balign 0x80
-    b   hang                    /* 0x480 */
+    b   el0_irq                 /* 0x480 IRQ: a preemption tick in user code */
     .balign 0x80
-    b   hang                    /* 0x500 */
+    b   el0_irq                 /* 0x500 FIQ: KVM's vGICv2 signals the group-0
+                                   preemption SPI as an FIQ, so take it here too */
     .balign 0x80
-    b   hang                    /* 0x580 */
+    b   serror_entry            /* 0x580 SError */
 
     /* Lower EL, AArch32 (unused). */
     .balign 0x80
@@ -91,7 +92,7 @@ arm64_vectors:
 /****************************************************************
  * App synchronous exception: SVC -> syscall, else -> abort.
  ****************************************************************/
-el1t_sync:
+el0_sync:
     /* On SP_EL1 (the process handler stack). Peek at ESR without disturbing the
      * app registers: stash x0, read the exception class, branch. */
     str     x0, [sp, #-16]!
@@ -193,7 +194,7 @@ restore_tf:
     eret
 
 /****************************************************************
- * App IRQ (vector 0x080, taken from EL1t): a preemption tick delivered while a
+ * App IRQ (vector 0x480, taken from EL0t): a preemption tick delivered while a
  * Linux user thread runs. Save the full user register set into the running
  * process's trapframe exactly as svc_entry does, run the C event handler on
  * SP_EL1 (it acknowledges the host IRQ line and may reschedule to another task),
@@ -201,7 +202,7 @@ restore_tf:
  * runs without nesting; the kernel itself always runs with IRQs masked, so this
  * vector only ever fires from user mode.
  ****************************************************************/
-el1t_irq:
+el0_irq:
     stp     x0, x1, [sp, #-16]!
     mrs     x0, tpidr_el1
     ldr     x0, [x0]
@@ -369,12 +370,11 @@ abort_entry:
 
 9:
     /* pf_handle declined to back the page. If the fault came from the app (it
-     * runs at EL1t, so SPSR_EL1.M[3:0] == 0b0100), deliver a signal to it; a
+     * runs at EL0t, so SPSR_EL1.M[3:0] == 0b0000), deliver a signal to it; a
      * fault from the kernel itself (EL1h) is unrecoverable. */
     mrs     x0, spsr_el1
     and     x0, x0, #0xf
-    cmp     x0, #0x4
-    b.ne    8f                      /* not EL1t: fatal */
+    cbnz    x0, 8f                  /* not EL0t: fatal */
 
     /* Save the faulting app context into lproc_cur->tf (its first field), the
      * way svc_entry does, so linux_fault_entry can run a handler against it. The
@@ -471,11 +471,11 @@ hang:
     b       .
 
 /****************************************************************
- * linux_jump / linux_resume: enter user code at EL1t.
+ * linux_jump / linux_resume: enter user code at EL0t.
  ****************************************************************/
     .global linux_jump
 linux_jump:
-    /* x0 = entry, x1 = user sp. Enter EL1t (SPSel=0 -> SP_EL0) with IRQ
+    /* x0 = entry, x1 = user sp. Enter EL0t (unprivileged, SP_EL0) with IRQ
      * unmasked so the preemption timer can interrupt a user compute loop; FIQ,
      * SError and Debug stay masked. The kernel runs with all interrupts masked,
      * so only user code is preemptible. SP_EL1 is the handler stack for the
@@ -484,7 +484,7 @@ linux_jump:
     bl      arch_fpstate_zero_current   /* a fresh image starts with clean FP state */
     msr     sp_el0, x1
     msr     elr_el1, x0
-    mov     x2, #0x304             /* SPSR: EL1t (M=0b0100), DAIF=0b1001 (I and F clear) */
+    mov     x2, #0x300             /* SPSR: EL0t (M=0b0000), DAIF=0b1100 (I and F clear) */
     msr     spsr_el1, x2
 
     mrs     x2, tpidr_el1

@@ -635,8 +635,8 @@ p9_stat(uint32_t fid, struct p9_stat *out)
         (void)p9i_u64(&in);         /* valid */
         p9i_qid(&in, &out->qid);
         uint32_t mode = p9i_u32(&in);
-        (void)p9i_u32(&in);         /* uid */
-        (void)p9i_u32(&in);         /* gid */
+        uint32_t uid = p9i_u32(&in);
+        uint32_t gid = p9i_u32(&in);
         (void)p9i_u64(&in);         /* nlink */
         uint64_t rdev = p9i_u64(&in);
         uint64_t size = p9i_u64(&in);
@@ -654,7 +654,9 @@ p9_stat(uint32_t fid, struct p9_stat *out)
         (void)p9i_u64(&in);         /* data_version */
         if (in.ok) {
             uint32_t ft = mode & P9_FT_MASK;
-            out->mode = mode & 0777u;
+            out->mode = mode & 07777u;
+            out->uid = uid;
+            out->gid = gid;
             out->ftype = (ft == P9_FT_REG || ft == P9_FT_DIR) ? 0 : ft;
             out->rdev = (uint32_t)rdev;
             out->length = size;

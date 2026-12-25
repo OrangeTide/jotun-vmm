@@ -19,8 +19,10 @@
 #include <unistd.h>
 
 struct p9hostdir {
-    char root[PATH_MAX];                /* canonical host directory root */
-    int  writable;                      /* serve create/write/truncate/remove */
+    char     root[PATH_MAX];            /* canonical host directory root */
+    int      writable;                  /* serve create/write/truncate/remove */
+    uint32_t uid;                       /* single owner reported for all nodes */
+    uint32_t gid;
     /* A one-entry read cache: a library is read sequentially, so keeping the
      * last file open turns a run of reads into a single open. */
     char cur_handle[P9_HANDLE_MAX];
@@ -144,11 +146,13 @@ resolve_chroot(const char *root, const char *rel, char *out, size_t cap)
 /* The host handle (a path relative to the root; "" is the root itself) is the
  * node's handle. Fill a node from a stat of it. */
 static void
-fill_node(struct p9_node *out, const char *rel, const char *name,
-          const struct stat *st)
+fill_node(const struct p9hostdir *c, struct p9_node *out, const char *rel,
+          const char *name, const struct stat *st)
 {
     out->is_dir = S_ISDIR(st->st_mode) ? 1 : 0;
     out->mode = st->st_mode & 0777;
+    out->uid = c->uid;
+    out->gid = c->gid;
     out->length = out->is_dir ? 0 : (uint64_t)st->st_size;
     out->qid_path = (uint64_t)st->st_ino;       /* host inode: stable, unique */
     out->mtime = (uint32_t)st->st_mtime;        /* real host mtime, Unix seconds */
@@ -167,7 +171,7 @@ hd_root(void *vctx, struct p9_node *out)
     struct stat st;
     if (stat(c->root, &st) != 0)
         return -1;
-    fill_node(out, "", "/", &st);
+    fill_node(c, out, "", "/", &st);
     return 0;
 }
 
@@ -195,7 +199,7 @@ hd_walk(void *vctx, const struct p9_node *dir, const char *name,
     struct stat st;
     if (stat(real, &st) != 0)
         return -1;
-    fill_node(out, rel, name, &st);
+    fill_node(c, out, rel, name, &st);
     return 0;
 }
 
@@ -355,7 +359,7 @@ hd_create(void *vctx, const struct p9_node *dir, const char *name,
     struct stat st;
     if (stat(full, &st) != 0)
         return -1;
-    fill_node(out, rel, name, &st);
+    fill_node(c, out, rel, name, &st);
     return 0;
 }
 
@@ -480,6 +484,16 @@ p9hostdir_open(const char *path, int writable, void **ctxout)
     c->cur_wfd = -1;
     *ctxout = c;
     return &hostdir_backend;
+}
+
+void
+p9hostdir_set_owner(void *ctx, uint32_t uid, uint32_t gid)
+{
+    struct p9hostdir *c = ctx;
+    if (!c)
+        return;
+    c->uid = uid;
+    c->gid = gid;
 }
 
 void

@@ -108,7 +108,7 @@ static uint32_t
 node_posix_mode(const struct p9_node *n)
 {
     uint32_t ft = n->is_dir ? P9_FT_DIR : (n->ftype ? n->ftype : P9_FT_REG);
-    return ft | (n->mode & 0777u);
+    return ft | (n->mode & 07777u);
 }
 
 static void
@@ -396,13 +396,13 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         struct stat hst;            /* the mode may have changed by another fid */
         if (s->fids[fi].open && s->fids[fi].hostfd >= 0 &&
             fstat(s->fids[fi].hostfd, &hst) == 0)
-            n->mode = hst.st_mode & 0777u;
+            n->mode = hst.st_mode & 07777u;
         reply_hdr(&o, rsp, rspcap, P9_RGETATTR, tag);
         p9o_u64(&o, valid);
         put_qid(&o, n);
         p9o_u32(&o, node_posix_mode(n));
-        p9o_u32(&o, 0);                     /* uid */
-        p9o_u32(&o, 0);                     /* gid */
+        p9o_u32(&o, n->uid);                /* uid */
+        p9o_u32(&o, n->gid);                /* gid */
         p9o_u64(&o, 1);                     /* nlink */
         p9o_u64(&o, n->rdev);               /* rdev */
         p9o_u64(&o, n->length);             /* size */

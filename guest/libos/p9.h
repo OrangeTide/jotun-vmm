@@ -15,7 +15,9 @@
 /* Decoded attributes from Tgetattr. */
 struct p9_stat {
     struct p9_qid qid;
-    uint32_t      mode;             /* low 9 permission bits */
+    uint32_t      mode;             /* permission bits (07777) */
+    uint32_t      uid;              /* owner uid */
+    uint32_t      gid;              /* owner gid */
     uint32_t      mtime;            /* modification time, Unix seconds (0 if none) */
     uint64_t      length;
     uint32_t      ftype;            /* P9_FT_* for a special file, else 0 */

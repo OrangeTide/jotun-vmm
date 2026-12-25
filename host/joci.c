@@ -1003,6 +1003,7 @@ tar_next(struct tarreader *tr, struct tarent *e)
 struct node {
     char *name;
     unsigned mode;              /* type bits plus low permission bits */
+    unsigned uid, gid;          /* owner ids from the tar entry */
     char hash[CAS_HASH_HEX + 1];
     long layer;
     struct node **children;
@@ -1441,6 +1442,8 @@ store_node(struct node *n, char hash_out[CAS_HASH_HEX + 1])
         }
         snprintf(e.name, sizeof e.name, "%s", child->name);
         e.mode = (int)child->mode;
+        e.uid = (int)child->uid;
+        e.gid = (int)child->gid;
         if (node_type(child) == CAS_TREE_S_IFDIR) {
             if (store_node(child, e.hash) != 0)
                 goto done;
@@ -1562,11 +1565,15 @@ flatten_entry(struct tarreader *tr, struct tarent *e)
         unsigned mode = CAS_TREE_S_IFDIR | (e->mode & 0777);
         if (ex && node_type(ex) == CAS_TREE_S_IFDIR) {
             ex->mode = mode;
+            ex->uid = e->uid;
+            ex->gid = e->gid;
             ex->layer = g_layer;
         } else {
             struct node *n = replace_child(parent, base, mode);
             if (!n)
                 goto done;
+            n->uid = e->uid;
+            n->gid = e->gid;
         }
         g_stats.dirs++;
         rc = tar_skip_data(tr, e->size);
@@ -1593,6 +1600,8 @@ flatten_entry(struct tarreader *tr, struct tarent *e)
             free(data);
             goto done;
         }
+        n->uid = e->uid;
+        n->gid = e->gid;
         free(data);
         g_stats.files++;
         rc = 0;
@@ -1606,6 +1615,8 @@ flatten_entry(struct tarreader *tr, struct tarent *e)
         n = replace_child(parent, base, CAS_TREE_S_IFLNK | 0777);
         if (!n || put_blob(e->linkname, strlen(e->linkname), n->hash) != 0)
             goto done;
+        n->uid = e->uid;
+        n->gid = e->gid;
         g_stats.links++;
         rc = tar_skip_data(tr, e->size);
     } else if (e->type == '1') {
@@ -1632,12 +1643,15 @@ flatten_entry(struct tarreader *tr, struct tarent *e)
             /* Copy before replacing: the target may be the very node the
              * new entry replaces. */
             char thash[CAS_HASH_HEX + 1];
-            unsigned tmode = target->mode;
+            unsigned tmode = target->mode, tuid = target->uid,
+                     tgid = target->gid;
             strcpy(thash, target->hash);
             n = replace_child(parent, base, tmode);
             if (!n)
                 goto done;
             strcpy(n->hash, thash);
+            n->uid = tuid;
+            n->gid = tgid;
         }
         g_stats.hardlinks++;
         rc = tar_skip_data(tr, e->size);
@@ -1654,6 +1668,8 @@ flatten_entry(struct tarreader *tr, struct tarent *e)
         n = replace_child(parent, base, typebits | (e->mode & 0777));
         if (!n || put_blob(text, strlen(text), n->hash) != 0)
             goto done;
+        n->uid = e->uid;
+        n->gid = e->gid;
         if (e->type == '6' || e->type == 's')
             g_stats.fifos++;
         else
@@ -2178,7 +2194,7 @@ print_stats(void)
                 (unsigned long long)g_stats.suid_dropped);
     if (g_stats.nonroot)
         fprintf(stderr, "%s: %llu entries had a non-root uid/gid, "
-                "recorded as root\n", progname,
+                "recorded in the tree\n", progname,
                 (unsigned long long)g_stats.nonroot);
     if (g_stats.longpaths)
         fprintf(stderr, "%s: warning: %llu paths exceed 191 bytes and "

@@ -21,6 +21,9 @@
 const struct p9_backend *p9hostdir_open(const char *path, int writable,
                                         void **ctx);
 
+/* Set the single owner reported for every node on this host mount. */
+void p9hostdir_set_owner(void *ctx, uint32_t uid, uint32_t gid);
+
 void p9hostdir_close(void *ctx);
 
 #endif /* P9HOSTDIR_H */

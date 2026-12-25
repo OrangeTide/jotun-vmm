@@ -409,12 +409,14 @@ struct lfd {
     enum fd_kind kind;          /* the backend this descriptor speaks to */
     const struct fd_ops *ops;   /* kind's ops table (set with the kind) */
     int      is9w;              /* FD_9P opened writable (a host rw mount) */
-    int      devno;             /* which device (a DEV_* kind) when FD_DEV */
-    int      epidx;             /* epoll pool index when FD_EPOLL */
-    int      efdidx;            /* eventfd pool index when FD_EVENTFD */
-    int      sidx;              /* usock pool index when FD_SOCK */
-    int      pidx;              /* pipe pool index when FD_PIPE */
-    int      ridx;              /* ramfs index when FD_RAM */
+    union {                     /* the pool index, by kind */
+        int  devno;             /* which device (a DEV_* kind) when FD_DEV */
+        int  epidx;             /* epoll pool index when FD_EPOLL */
+        int  efdidx;            /* eventfd pool index when FD_EVENTFD */
+        int  sidx;              /* usock pool index when FD_SOCK */
+        int  pidx;              /* pipe pool index when FD_PIPE */
+        int  ridx;              /* ramfs index when FD_RAM */
+    };
     int      wr;                /* pipe write end when set, else read end */
     int      cloexec;           /* close this fd on execve (O_CLOEXEC/FD_CLOEXEC);
                                  * subprocess marks its exec-error pipe this way
@@ -424,6 +426,7 @@ struct lfd {
                                  * fdopen checks it to accept the stream mode */
     uint32_t p9fid;             /* backing 9P fid, 0 for the console fds */
     uint32_t mode;              /* permission bits at open, when FD_9P */
+    uint32_t uid, gid;          /* owner at open, when FD_9P */
     /* The seekable position lives in a shared open-file description, so a dup'd
      * or forked fd advances the same offset, as Unix requires: writes by any
      * sharer move the one cursor, which is what lets a shell point several
@@ -452,6 +455,8 @@ struct ramfile {
     int      unlinked;          /* name removed; slot held until the last fd closes */
     int      nref;              /* open fds referencing this entry */
     uint32_t mode;              /* permission bits (07777) */
+    uint32_t uid;               /* owner uid */
+    uint32_t gid;               /* owner gid */
     char     name[RAMFS_NAME];
     uint8_t *data;
     uint32_t len;
@@ -649,6 +654,8 @@ struct usock {
     int      peer;                  /* connected: peer endpoint index, else -1 */
     int      peer_closed;           /* the peer endpoint has gone away (read EOF) */
     uint32_t mode;                  /* permission bits of the bound name */
+    uint32_t uid;                   /* owner uid */
+    uint32_t gid;                   /* owner gid */
     int      shut_rd, shut_wr;      /* shutdown() halves */
     uint32_t head, count;           /* receive ring: bytes the peer wrote to us */
     uint8_t  buf[USOCK_BUF];
@@ -764,6 +771,10 @@ struct lshared {
      * Inherited across fork/vfork/execve; 0 is root. */
     uint32_t uid, euid, suid;
     uint32_t gid, egid, sgid;
+#define LINUX_NGROUPS 32
+    uint32_t groups[LINUX_NGROUPS];
+    uint8_t  ngroups;
+    uint8_t  dumpable;          /* 1 = dumpable (default), 0 = cleared on cred change */
     /* Process group and session IDs for tty job control. */
     int      pgid;
     uint32_t umask;             /* file mode creation mask */
@@ -873,6 +884,18 @@ linux_fault_ident(void)
 
 static long do_execve(const char *path, const char *const *argv,
                       const char *const *envp);
+#define ACC_X 1
+#define ACC_W 2
+#define ACC_R 4
+static int may_access(uint32_t fuid, uint32_t fgid, uint32_t fmode, int isdir,
+                      int want, int use_real);
+static int may_search_path(const char *key, int use_real);
+static uint64_t dirc_gen;               /* see dir_meta */
+static int walk_key(char *key, size_t n, int follow, int use_real);
+static int is_owner(uint32_t fuid);
+static uint32_t fd_file_mode(struct lfd *f, uint32_t *uid, uint32_t *gid);
+static int may_parent_write(const char *key, uint32_t *puid, uint32_t *pmode);
+static int may_sticky_remove(uint32_t dir_uid, uint32_t dir_mode, uint32_t ent_uid);
 static struct lfd *fd_get(long fd);
 static void __attribute__((noreturn)) do_exit(long code, int group);
 static vmspace_t linux_vmspace_setup(void);
@@ -1259,6 +1282,7 @@ do_brk(uint64_t want)
 }
 
 /* Defined with the fid pool below; pinned across 9P data transfers. */
+static int fd_mode_ok(const struct lfd *f, int writing);
 static void p9_pin(uint32_t fid);
 static void p9_unpin(uint32_t fid);
 
@@ -1274,6 +1298,8 @@ mmap_fill(long fd, uint64_t va, uint64_t off, uint64_t len)
     struct lfd *f = fd_get(fd);
     if (!f || f->kind == FD_CON || f->kind == FD_PIPE || f->kind == FD_DIR)
         return -LERR_BADF;
+    if (!fd_mode_ok(f, 0))
+        return -LERR_ACCES;
     uint8_t *dst = (uint8_t *)(uintptr_t)va;
     if (f->kind == FD_RAM) {                     /* ramfs file: copy from its buffer */
         struct ramfile *rf = &ramfs[f->ridx];
@@ -2190,58 +2216,84 @@ proc_stat_leaf(const char *key, uint64_t *ino, char *linkbuf, size_t linkcap)
     return PROC_NONE;
 }
 
+/* Linux ptrace-read access check for sensitive /proc/<pid> entries
+ * (environ, maps, fd/, exe, cwd, root): same process, root, or matching
+ * uid/euid/suid and gid/egid/sgid on a dumpable target. */
+static int
+proc_may_access(const struct lshared *target)
+{
+    if (!lproc_cur || !target)
+        return 0;
+    const struct lshared *me = lproc_cur->sh;
+    if (me == target || me->euid == 0)
+        return 1;
+    if (target->dumpable &&
+        me->euid == target->uid && me->euid == target->euid &&
+        me->euid == target->suid &&
+        me->egid == target->gid && me->egid == target->egid &&
+        me->egid == target->sgid)
+        return 1;
+    return 0;
+}
+
 /* Resolve procfs symlinks in key (both interior components like proc/self/stat
- * and, when follow_final is set, a final symlink like proc/self/exe). */
-static void
+ * and, when follow_final is set, a final symlink like proc/self/exe).
+ * Returns 0 on success or -LERR_ACCES if traversing a restricted /proc/<pid>
+ * symlink is denied. */
+static int
 proc_resolve_links(char *key, size_t cap, int follow_final)
 {
     if (!lproc_cur)
-        return;
+        return 0;
     for (int depth = 0; depth < 16 && proc_is_key(key); depth++) {
         if (key[4] == '\0')
-            return;
+            return 0;
         const char *sub = key + 5;
         char target[RAMFS_NAME];
         const char *tail = NULL;
 
         if (strncmp(sub, "self", 4) == 0 && (sub[4] == '\0' || sub[4] == '/')) {
             if (sub[4] == '\0' && !follow_final)
-                return;
+                return 0;
             snprintf(target, sizeof target, "/proc/%d", lproc_cur->sh->pid);
             tail = (sub[4] == '/') ? sub + 5 : NULL;
         } else if (strncmp(sub, "thread-self", 11) == 0 &&
                    (sub[11] == '\0' || sub[11] == '/')) {
             if (sub[11] == '\0' && !follow_final)
-                return;
+                return 0;
             snprintf(target, sizeof target, "/proc/%d/task/%d",
                      lproc_cur->sh->pid, lproc_cur->tid);
             tail = (sub[11] == '/') ? sub + 12 : NULL;
         } else if (strcmp(sub, "mounts") == 0) {
             if (!follow_final)
-                return;
+                return 0;
             snprintf(target, sizeof target, "/proc/%d/mounts", lproc_cur->sh->pid);
         } else {
             const char *rest = NULL;
             int pid = proc_parse_pos(sub, &rest);
             struct lshared *sh = proc_find_sh(pid);
             if (!sh || !*rest)
-                return;
+                return 0;
             if (strncmp(rest, "task/", 5) == 0) {
                 const char *trest = NULL;
                 int tid = proc_parse_pos(rest + 5, &trest);
                 if (tid <= 0 || !proc_find_thr(sh, tid) || !*trest)
-                    return;
+                    return 0;
                 rest = trest;
             }
             if (strncmp(rest, "exe", 3) == 0 && (rest[3] == '\0' || rest[3] == '/')) {
                 if (rest[3] == '\0' && !follow_final)
-                    return;
+                    return 0;
+                if (!proc_may_access(sh))
+                    return -LERR_ACCES;
                 strlcpy(target, sh->exe[0] ? sh->exe : "/", sizeof target);
                 tail = (rest[3] == '/') ? rest + 4 : NULL;
             } else if (strncmp(rest, "cwd", 3) == 0 &&
                        (rest[3] == '\0' || rest[3] == '/')) {
                 if (rest[3] == '\0' && !follow_final)
-                    return;
+                    return 0;
+                if (!proc_may_access(sh))
+                    return -LERR_ACCES;
                 if (sh->cwd[0])
                     snprintf(target, sizeof target, "/%s", sh->cwd);
                 else
@@ -2250,28 +2302,32 @@ proc_resolve_links(char *key, size_t cap, int follow_final)
             } else if (strncmp(rest, "root", 4) == 0 &&
                        (rest[4] == '\0' || rest[4] == '/')) {
                 if (rest[4] == '\0' && !follow_final)
-                    return;
+                    return 0;
+                if (!proc_may_access(sh))
+                    return -LERR_ACCES;
                 strlcpy(target, "/", sizeof target);
                 tail = (rest[4] == '/') ? rest + 5 : NULL;
             } else if (strncmp(rest, "fd/", 3) == 0) {
                 const char *frest = NULL;
                 int fd = proc_parse_pos(rest + 3, &frest);
                 if (fd < 0 || fd >= LINUX_NFD || !sh->fdtab[fd].used)
-                    return;
+                    return 0;
                 if (*frest == '\0' && !follow_final)
-                    return;
+                    return 0;
+                if (!proc_may_access(sh))
+                    return -LERR_ACCES;
                 /* A console or synthetic-device fd is duplicated as a
                  * descriptor, not reopened by path: the /dev/console path
                  * would lose the console read side. Leave the fd key for
                  * open_proc to clone. */
                 if (sh->fdtab[fd].kind == FD_CON || sh->fdtab[fd].kind == FD_DEV)
-                    return;
+                    return 0;
                 proc_fd_target(sh, fd, target, sizeof target);
                 if (target[0] != '/')
-                    return;             /* pipe:[...], socket:[...]: not a path */
+                    return 0;           /* pipe:[...], socket:[...]: not a path */
                 tail = (*frest != '\0') ? frest : NULL;
             } else {
-                return;
+                return 0;
             }
         }
 
@@ -2282,6 +2338,7 @@ proc_resolve_links(char *key, size_t cap, int follow_final)
             strlcpy(joined, target, sizeof joined);
         norm_key(joined, key, cap);
     }
+    return 0;
 }
 
 struct pgen {
@@ -2537,6 +2594,8 @@ proc_generate(const char *key, struct pgen *g)
         return 0;
     }
     if (strcmp(rest, "environ") == 0) {
+        if (!proc_may_access(sh))
+            return -LERR_ACCES;
         if (sh->environ && sh->environ_len)
             pgen_append(g, sh->environ, sh->environ_len);
         return 0;
@@ -2610,6 +2669,8 @@ proc_generate(const char *key, struct pgen *g)
         return 0;
     }
     if (strcmp(rest, "maps") == 0) {
+        if (!proc_may_access(sh))
+            return -LERR_ACCES;
         if (sh->img_hi > sh->img_lo)
             pgen_printf(g, "%08llx-%08llx r-xp 00000000 00:00 0          %s\n",
                         (unsigned long long)sh->img_lo,
@@ -2664,6 +2725,8 @@ open_proc(const char *key, long flags)
                     rest = trest;
             }
             if (strncmp(rest, "fd/", 3) == 0) {
+                if (!proc_may_access(sh))
+                    return -LERR_ACCES;
                 const char *frest = NULL;
                 int tfd = proc_parse_pos(rest + 3, &frest);
                 if (tfd >= 0 && tfd < LINUX_NFD && *frest == '\0' &&
@@ -2694,6 +2757,21 @@ open_proc(const char *key, long flags)
     if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))
         return -LERR_ACCES;
     if (pt == PROC_DIR) {
+        if (key[4] == '/') {
+            const char *rest = NULL;
+            int pid = proc_parse_pos(key + 5, &rest);
+            struct lshared *sh = proc_find_sh(pid);
+            if (sh && rest) {
+                if (strncmp(rest, "task/", 5) == 0) {
+                    const char *trest = NULL;
+                    int tid = proc_parse_pos(rest + 5, &trest);
+                    if (proc_find_thr(sh, tid))
+                        rest = trest;
+                }
+                if (strcmp(rest, "fd") == 0 && !proc_may_access(sh))
+                    return -LERR_ACCES;
+            }
+        }
         int fd = fd_alloc();
         if (fd < 0)
             return -LERR_NOMEM;
@@ -2763,41 +2841,51 @@ open_proc(const char *key, long flags)
  * non-link key, a bundle path, or a chain that exceeds the limit is left as is.
  * Callers that must act on the link itself (lstat, readlink, symlink, unlink)
  * do not call this. */
+static int follow_link_once(char *key, size_t n);
+
 static void
 follow_link_key(char *key, size_t n)
 {
-    for (int depth = 0; depth < 16; depth++) {
-        int ri = ramfs_find(key);
-        if (ri < 0 || !ramfs[ri].is_link)
+    for (int depth = 0; depth < 16; depth++)
+        if (!follow_link_once(key, n))
             return;
-        char target[UPATH_MAX];
-        uint32_t tl = ramfs[ri].len;
-        if (tl >= sizeof target)
-            tl = sizeof target - 1;
-        memcpy(target, ramfs[ri].data, tl);
-        target[tl] = 0;
-        if (target[0] == '/') {
-            norm_key(target, key, n);
-        } else {
-            /* Join the target onto the link's parent directory (key up to its
-             * last slash), then normalize so "." and ".." resolve. */
-            char joined[UPATH_MAX];
-            size_t cut = strlen(key);
-            while (cut > 0 && key[cut - 1] != '/')
-                cut--;
-            if (cut > 0)
-                cut--;                      /* drop the slash */
-            size_t w = 0;
-            for (size_t i = 0; i < cut && w < sizeof joined - 1; i++)
-                joined[w++] = key[i];
-            if (w < sizeof joined - 1)
-                joined[w++] = '/';
-            for (size_t i = 0; target[i] && w < sizeof joined - 1; i++)
-                joined[w++] = target[i];
-            joined[w] = 0;
-            norm_key(joined, key, n);
-        }
+}
+
+/* One hop of follow_link_key. Returns 1 when key was a link and was replaced. */
+static int
+follow_link_once(char *key, size_t n)
+{
+    int ri = ramfs_find(key);
+    if (ri < 0 || !ramfs[ri].is_link)
+        return 0;
+    char target[UPATH_MAX];
+    uint32_t tl = ramfs[ri].len;
+    if (tl >= sizeof target)
+        tl = sizeof target - 1;
+    memcpy(target, ramfs[ri].data, tl);
+    target[tl] = 0;
+    if (target[0] == '/') {
+        norm_key(target, key, n);
+    } else {
+        /* Join the target onto the link's parent directory (key up to its
+         * last slash), then normalize so "." and ".." resolve. */
+        char joined[UPATH_MAX];
+        size_t cut = strlen(key);
+        while (cut > 0 && key[cut - 1] != '/')
+            cut--;
+        if (cut > 0)
+            cut--;                      /* drop the slash */
+        size_t w = 0;
+        for (size_t i = 0; i < cut && w < sizeof joined - 1; i++)
+            joined[w++] = key[i];
+        if (w < sizeof joined - 1)
+            joined[w++] = '/';
+        for (size_t i = 0; target[i] && w < sizeof joined - 1; i++)
+            joined[w++] = target[i];
+        joined[w] = 0;
+        norm_key(joined, key, n);
     }
+    return 1;
 }
 
 /* Release a destroyed slot's backing buffer and mark it free. The buffer is
@@ -2806,6 +2894,8 @@ follow_link_key(char *key, size_t n)
 static void
 ramfs_free_slot(int i)
 {
+    if (ramfs[i].is_dir || ramfs[i].is_link)
+        dirc_gen++;
     if (ramfs[i].data)
         kfree(ramfs[i].data);
     ramfs[i].data = NULL;
@@ -2851,7 +2941,9 @@ ramfs_create(const char *name, int is_dir)
             ramfs[i].len = 0;
             ramfs[i].cap = 0;
             ramfs[i].mtime = fs_stamp();
-            ramfs[i].mode = is_dir ? 0755 : 0644;
+            ramfs[i].mode = is_dir ? (strcmp(key, "tmp") == 0 ? 01777 : 0755) : 0644;
+            ramfs[i].uid = lproc_cur ? lproc_cur->sh->euid : 0;
+            ramfs[i].gid = lproc_cur ? lproc_cur->sh->egid : 0;
             return i;
         }
     }
@@ -3058,6 +3150,19 @@ bundle_path(const char *p)
     return p;
 }
 
+/* Whether the descriptor was opened for this direction. Only the kinds a path
+ * open produces carry an access mode; pipes check their own end, and sockets
+ * and eventfds go both ways. */
+static int
+fd_mode_ok(const struct lfd *f, int writing)
+{
+    if (f->kind != FD_RAM && f->kind != FD_9P && f->kind != FD_DEV &&
+        f->kind != FD_PROC)
+        return 1;
+    int acc = f->oflags & O_ACCMODE;
+    return acc == O_RDWR || acc == (writing ? O_WRONLY : O_RDONLY);
+}
+
 static long eventfd_read(struct lfd *f, void *buf, unsigned long count);
 static long eventfd_write(struct lfd *f, const void *buf, unsigned long count);
 
@@ -3069,7 +3174,7 @@ do_write(long fd, const char *buf, unsigned long len)
 {
     struct lfd *f = fd_get(fd);
 
-    if (!f)
+    if (!f || !fd_mode_ok(f, 1))
         return -LERR_BADF;
     if (len && !user_ok((uint64_t)(uintptr_t)buf, len))
         return -LERR_FAULT;
@@ -3167,41 +3272,6 @@ at_path(long dirfd, const char *path, char *buf, size_t n, long *err)
         buf[w++] = *s;
     buf[w] = 0;
     return buf;
-}
-
-/* utimensat/futimens: set a file's timestamps. A host-mount file keeps its own
- * host mtime (times are not pushed back over 9P), so for those this succeeds
- * without changing anything, which is all a build's `touch` of a freshly
- * written dependency file needs. An overlay file's mtime is stamped so a later
- * make still sees it as current. Both forms are accepted: the path form (a
- * dirfd and a user path pointer) and the fd form (a NULL user path, i.e.
- * futimens on the dirfd). The requested times are not honored precisely, only
- * "now". Kept out of the syscall dispatch so its path buffers do not add to
- * that function's single -O0 stack frame. */
-static long
-do_utimensat(long dirfd, uint64_t upath)
-{
-    if (upath == 0) {                           /* futimens(fd) */
-        struct lfd *f = fd_get(dirfd);
-        if (!f)
-            return -LERR_BADF;
-        if (f->kind == FD_RAM)
-            ramfs[f->ridx].mtime = fs_stamp();
-        return 0;
-    }
-    char pb[UPATH_MAX], ab[RAMFS_NAME], kb[RAMFS_NAME];
-    long e;
-    const char *up = user_path(upath, pb, &e);
-    if (!up)
-        return e;
-    const char *p = at_path(dirfd, up, ab, sizeof ab, &e);
-    if (e)
-        return e;
-    resolve_path(p, kb, sizeof kb);
-    int ri = ramfs_find(kb);
-    if (ri >= 0)
-        ramfs[ri].mtime = fs_stamp();
-    return 0;                                   /* host/bundle files keep mtime */
 }
 
 /* Open a file on a writable host mount over 9P: Topen an existing file (with
@@ -3362,6 +3432,7 @@ remove_9p(const char *key)
         fid_release(fid);
         return -LERR_NOENT;
     }
+    dirc_gen++;
     long rc = p9_remove(fid) == 0 ? 0 : -LERR_ACCES;   /* Tremove clunks */
     fid_release(fid);
     return rc;
@@ -3420,6 +3491,7 @@ rename_9p(const char *oldkey, const char *newkey)
         return -LERR_NOENT;
     }
     long rc = p9_rename(of, nf, oleaf, nleaf) == 0 ? 0 : -LERR_XDEV;
+    dirc_gen++;
     p9_clunk(of);
     fid_release(of);
     p9_clunk(nf);
@@ -3461,10 +3533,16 @@ do_open(const char *path, long flags, long mode)
     resolve_path(path, key, sizeof key);
     devfd_to_proc(key, sizeof key);
     if (!(flags & O_NOFOLLOW)) {
-        proc_resolve_links(key, sizeof key, 1);
-        follow_link_key(key, sizeof key);
+        int prc = proc_resolve_links(key, sizeof key, 1);
+        if (prc < 0)
+            return prc;
+        int sr = walk_key(key, sizeof key, 1, 0);
+        if (sr < 0)
+            return sr;
     } else {
-        proc_resolve_links(key, sizeof key, 0);
+        int prc = proc_resolve_links(key, sizeof key, 0);
+        if (prc < 0)
+            return prc;
     }
     int writing = (flags & (O_WRONLY | O_RDWR)) != 0;
 
@@ -3482,10 +3560,32 @@ do_open(const char *path, long flags, long mode)
         return open_dev(dk, flags);
     int isdevdir = dev_is_dir(key);
 
+    int sr = may_search_path(key, 0);
+    if (sr < 0)
+        return sr;
+
+    int want = 0;
+    int acc = (int)(flags & O_ACCMODE);
+    if (acc == O_RDONLY || acc == O_RDWR)
+        want |= ACC_R;
+    if (acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC))
+        want |= ACC_W;
+
     /* A write or create under a writable host mount goes to the host over 9P,
      * not to the in-RAM overlay, so build output lands on the host filesystem. */
-    if ((writing || (flags & O_CREAT)) && under_rw_mount(key))
+    if ((writing || (flags & O_CREAT)) && under_rw_mount(key)) {
+        struct p9_stat st;
+        if (stat_9p(key, !(flags & O_NOFOLLOW), &st) == 0) {
+            if (!may_access(st.uid, st.gid, st.mode,
+                            (st.qid.type & P9_QTDIR) != 0, want, 0))
+                return -LERR_ACCES;
+        } else if (flags & O_CREAT) {
+            int pr = may_parent_write(key, NULL, NULL);
+            if (pr < 0)
+                return pr;
+        }
         return open_9p_write(key, flags, mode);
+    }
 
     int ri = ramfs_find(key);               /* overlay entry (file or dir) */
     int is_ovl_dir = (ri >= 0 && ramfs[ri].is_dir);
@@ -3513,12 +3613,35 @@ do_open(const char *path, long flags, long mode)
         if (ri >= 0 && (flags & O_CREAT) && (flags & O_EXCL))
             return -LERR_EXIST;
         if (ri < 0) {
+            /* An existing bundle file is shadowed by an overlay file that
+             * keeps its owner and mode; only a new name needs a writable
+             * directory. */
+            struct p9_stat st;
+            int have = stat_9p(key, 1, &st) == 0;
+            if (have) {
+                if ((flags & O_CREAT) && (flags & O_EXCL))
+                    return -LERR_EXIST;
+                if (!may_access(st.uid, st.gid, st.mode, 0, want, 0))
+                    return -LERR_ACCES;
+            }
             if (!(flags & O_CREAT))
-                return -LERR_ROFS;          /* writing an existing RO bundle file */
+                return have ? -LERR_ROFS : -LERR_NOENT;
+            int pr = have ? 0 : may_parent_write(key, NULL, NULL);
+            if (pr < 0)
+                return pr;
             ri = ramfs_create(key, 0);
             if (ri < 0)
                 return -LERR_NOMEM;
             ramfs[ri].mode = (uint32_t)mode & 07777 & ~lproc_cur->sh->umask;
+            if (have) {
+                ramfs[ri].mode = st.mode & 07777;
+                ramfs[ri].uid = st.uid;
+                ramfs[ri].gid = st.gid;
+            }
+        } else {
+            if (!may_access(ramfs[ri].uid, ramfs[ri].gid, ramfs[ri].mode, 0,
+                            want, 0))
+                return -LERR_ACCES;
         }
         if (flags & O_TRUNC)
             ramfs[ri].len = 0;
@@ -3526,8 +3649,12 @@ do_open(const char *path, long flags, long mode)
     }
 
     /* Read-only: an overlay file shadows the bundle. */
-    if (ri >= 0 && !ramfs[ri].is_dir)
+    if (ri >= 0 && !ramfs[ri].is_dir) {
+        if (!may_access(ramfs[ri].uid, ramfs[ri].gid, ramfs[ri].mode, 0,
+                        want, 0))
+            return -LERR_ACCES;
         return open_ram(ri, flags);
+    }
 
     /* A directory, or a bundle/host file. Probe the 9P side. */
     int fd = fd_alloc();
@@ -3538,7 +3665,7 @@ do_open(const char *path, long flags, long mode)
         return -LERR_NOMEM;
 
     int have9 = 0, isdir9 = 0;
-    uint32_t mode9 = 0;
+    uint32_t mode9 = 0, uid9 = 0, gid9 = 0;
     uint64_t size = 0, ino = p9fid;
     if (ns_walk(key, p9fid) == 0) {
         struct p9_stat st;
@@ -3549,10 +3676,25 @@ do_open(const char *path, long flags, long mode)
                 return open_special(&st, flags);
             }
             have9 = 1;
-            mode9 = st.mode & 0777;
+            mode9 = st.mode & 07777;
+            uid9 = st.uid;
+            gid9 = st.gid;
             isdir9 = (st.qid.type & P9_QTDIR) != 0;
             size = st.length;
             ino = st.qid.path;
+            if (!may_access(st.uid, st.gid, mode9, isdir9, want, 0)) {
+                p9_clunk(p9fid);
+                fid_release(p9fid);
+                return -LERR_ACCES;
+            }
+        }
+    }
+    if (!have9 && is_ovl_dir) {
+        if (!may_access(ramfs[ri].uid, ramfs[ri].gid, ramfs[ri].mode, 1,
+                        want, 0)) {
+            p9_clunk(p9fid);
+            fid_release(p9fid);
+            return -LERR_ACCES;
         }
     }
     int isdir = is_ovl_dir || ramfs_is_dir_key(key) || (have9 && isdir9)
@@ -3579,6 +3721,8 @@ do_open(const char *path, long flags, long mode)
     fds[fd].used = 1;
     fd_set_kind(&fds[fd], isdir ? FD_DIR : FD_9P);
     fds[fd].mode = mode9;
+    fds[fd].uid = uid9;
+    fds[fd].gid = gid9;
     fds[fd].size = size;
     fds[fd].ino = ino;
     fds[fd].of = of;
@@ -5127,11 +5271,18 @@ do_bind(long fd, uint64_t uaddr, uint64_t addrlen)
     for (int i = 0; i < USOCK_MAX; i++)
         if (usocks[i].used && usocks[i].bound && strcmp(usocks[i].path, path) == 0)
             return -LERR_ADDRINUSE;
+    char skey[RAMFS_NAME];
+    resolve_path(path, skey, sizeof skey);
+    int pr = may_parent_write(skey, NULL, NULL);
+    if (pr < 0)
+        return pr;
     size_t n = 0;
     while (path[n] && n < USOCK_PATHMAX - 1) { s->path[n] = path[n]; n++; }
     s->path[n] = '\0';
     s->bound = 1;
     s->mode = 0777 & ~lproc_cur->sh->umask;
+    s->uid = lproc_cur->sh->euid;
+    s->gid = lproc_cur->sh->egid;
     return 0;
 }
 
@@ -5196,6 +5347,13 @@ do_connect(long fd, uint64_t uaddr, uint64_t addrlen)
     if (li < 0)
         return -LERR_CONNREFUSED;
     struct usock *L = &usocks[li];
+    char skey[RAMFS_NAME];
+    resolve_path(path, skey, sizeof skey);
+    int sr = may_search_path(skey, 0);
+    if (sr < 0)
+        return sr;
+    if (!may_access(L->uid, L->gid, L->mode, 0, ACC_W, 0))
+        return -LERR_ACCES;
     if (L->acceptq_n >= L->backlog)
         return -LERR_CONNREFUSED;
     int sv = usock_alloc();
@@ -5346,7 +5504,7 @@ do_read(long fd, void *buf, unsigned long count)
 {
     struct lfd *f = fd_get(fd);
 
-    if (!f)
+    if (!f || !fd_mode_ok(f, 0))
         return -LERR_BADF;
     if (count && !user_ok((uint64_t)(uintptr_t)buf, count))
         return -LERR_FAULT;
@@ -5455,6 +5613,8 @@ do_pread(long fd, void *buf, unsigned long count, uint64_t off)
 
     if (!f || f->kind == FD_CON || f->kind == FD_PIPE || f->kind == FD_DIR)
         return -LERR_BADF;
+    if (!fd_mode_ok(f, 0))
+        return -LERR_BADF;
     if (count && !user_ok((uint64_t)(uintptr_t)buf, count))
         return -LERR_FAULT;
     return pread_core(f, buf, count, off);
@@ -5470,6 +5630,8 @@ do_pwrite(long fd, const void *buf, unsigned long count, uint64_t off)
     struct lfd *f = fd_get(fd);
 
     if (!f || f->kind == FD_CON || f->kind == FD_PIPE || f->kind == FD_DIR)
+        return -LERR_BADF;
+    if (!fd_mode_ok(f, 1))
         return -LERR_BADF;
     if (count && !user_ok((uint64_t)(uintptr_t)buf, count))
         return -LERR_FAULT;
@@ -5493,7 +5655,7 @@ do_splice(long fd_in, uint64_t uoff_in, long fd_out, uint64_t uoff_out,
     (void)flags;
     struct lfd *fin = fd_get(fd_in);
     struct lfd *fout = fd_get(fd_out);
-    if (!fin || !fout)
+    if (!fin || !fout || !fd_mode_ok(fin, 0) || !fd_mode_ok(fout, 1))
         return -LERR_BADF;
     if (fin->kind != FD_PIPE && fout->kind != FD_PIPE)
         return -LERR_INVAL;             /* splice needs one pipe end */
@@ -5547,7 +5709,7 @@ do_sendfile(long out_fd, long in_fd, uint64_t uoff, unsigned long count)
 {
     struct lfd *fin = fd_get(in_fd);
     struct lfd *fout = fd_get(out_fd);
-    if (!fin || !fout)
+    if (!fin || !fout || !fd_mode_ok(fin, 0) || !fd_mode_ok(fout, 1))
         return -LERR_BADF;
     if (fin->kind == FD_PIPE || fin->kind == FD_CON || fin->kind == FD_DIR)
         return -LERR_INVAL;             /* the source must be seekable */
@@ -5662,6 +5824,8 @@ do_ftruncate(long fd, uint64_t len)
 
     if (!f)
         return -LERR_BADF;
+    if (!fd_mode_ok(f, 1))
+        return -LERR_INVAL;
     if (f->kind == FD_RAM) {
         long r = ramfs_set_len(&ramfs[f->ridx], len);
         if (r == 0)
@@ -5686,16 +5850,33 @@ do_truncate(const char *path, uint64_t len)
 {
     char key[RAMFS_NAME];
     resolve_path(path, key, sizeof key);
-    proc_resolve_links(key, sizeof key, 1);
-    follow_link_key(key, sizeof key);
+    int prc = proc_resolve_links(key, sizeof key, 1);
+    if (prc < 0)
+        return prc;
     if (proc_is_key(key))
         return -LERR_ACCES;
+    int sr = walk_key(key, sizeof key, 1, 0);
+    if (sr < 0)
+        return sr;
 
     int ri = ramfs_find(key);
-    if (ri >= 0 && !ramfs[ri].is_dir)
+    if (ri >= 0 && !ramfs[ri].is_dir) {
+        if (!may_access(ramfs[ri].uid, ramfs[ri].gid, ramfs[ri].mode, 0,
+                        ACC_W, 0))
+            return -LERR_ACCES;
         return ramfs_set_len(&ramfs[ri], len);
+    }
     if (ri >= 0)
         return -LERR_ISDIR;
+    struct p9_stat st;
+    if (stat_9p(key, 1, &st) != 0)
+        return -LERR_NOENT;
+    if (st.qid.type & P9_QTDIR)
+        return -LERR_ISDIR;
+    if (!may_access(st.uid, st.gid, st.mode, 0, ACC_W, 0))
+        return -LERR_ACCES;
+    if (!under_rw_mount(key))
+        return -LERR_ROFS;
 
     uint32_t fid = fid_alloc();
     if (fid == 0)
@@ -5741,6 +5922,8 @@ fill_stat(struct linux_stat *s, int isdir, uint64_t size, uint64_t ino,
 struct special {
     uint32_t mode;                      /* S_IFMT type and permission bits */
     uint32_t rdev;
+    uint32_t uid;
+    uint32_t gid;
 };
 
 /* The type and mode behind /proc/<pid>/fd/<n> when the descriptor has no path
@@ -5777,6 +5960,8 @@ meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
 {
     sp->mode = 0;
     sp->rdev = 0;
+    sp->uid = 0;
+    sp->gid = 0;
     if (mtime)
         *mtime = 0;                     /* 0 means: fall back to mtime_of_ino */
     if (proc_is_key(key) || devfd_is_key(key)) {
@@ -5792,7 +5977,9 @@ meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
         } else {
             strlcpy(pkey, key, sizeof pkey);
         }
-        proc_resolve_links(pkey, sizeof pkey, follow);
+        int prc = proc_resolve_links(pkey, sizeof pkey, follow);
+        if (prc < 0)
+            return prc;
         if (proc_is_key(pkey)) {
             uint64_t pino = PROC_INO_BASE;
             int pt = proc_stat_leaf(pkey, &pino, NULL, 0);
@@ -5805,6 +5992,15 @@ meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
                 sp->mode = follow ? proc_fd_mode(pkey) : S_IFLNK | 0777;
             else if (pt == PROC_REG)
                 sp->mode = S_IFREG | 0444;
+            if (pkey[4] == '/') {
+                const char *rest = NULL;
+                int pid = proc_parse_pos(pkey + 5, &rest);
+                struct lshared *sh = proc_find_sh(pid);
+                if (sh && sh->dumpable) {
+                    sp->uid = sh->euid;
+                    sp->gid = sh->egid;
+                }
+            }
             return 0;
         }
         key = pkey;
@@ -5830,6 +6026,8 @@ meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
         *ino = (uint64_t)(0x10000 + ri);
         sp->mode = ramfs[ri].is_link ? S_IFLNK | 0777
                  : (ramfs[ri].is_dir ? S_IFDIR : S_IFREG) | ramfs[ri].mode;
+        sp->uid = ramfs[ri].uid;
+        sp->gid = ramfs[ri].gid;
         return 0;
     }
     struct p9_stat st;
@@ -5838,8 +6036,13 @@ meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
         *isdir = 1;
         *size = 0;
         *ino = 1;
-        if (stat_9p(key, 1, &st) == 0 && (st.qid.type & P9_QTDIR))
-            sp->mode = S_IFDIR | (st.mode & 0777);
+        if (stat_9p(key, 1, &st) == 0 && (st.qid.type & P9_QTDIR)) {
+            sp->mode = S_IFDIR | (st.mode & 07777);
+            sp->uid = st.uid;
+            sp->gid = st.gid;
+        } else if (strcmp(key, "tmp") == 0) {
+            sp->mode = S_IFDIR | 01777;
+        }
         return 0;
     }
     int su = usock_bound_key(key);      /* a bound AF_UNIX socket name */
@@ -5848,20 +6051,258 @@ meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
         *size = 0;
         *ino = SOCK_INO_BASE + (uint64_t)su;
         sp->mode = S_IFSOCK | usocks[su].mode;
+        sp->uid = usocks[su].uid;
+        sp->gid = usocks[su].gid;
         return 0;
     }
-    if (stat_9p(key, follow, &st) != 0)
-        return -LERR_NOENT;
+    if (stat_9p(key, follow, &st) != 0) {
+        if (strcmp(key, "tmp") != 0)
+            return -LERR_NOENT;
+        *isdir = 1;                     /* an image without /tmp still has one */
+        *size = 0;
+        *ino = 1;
+        sp->mode = S_IFDIR | 01777;
+        return 0;
+    }
     *isdir = (st.qid.type & P9_QTDIR) != 0;
     *size = st.length;
     *ino = st.qid.path;
     if (mtime)
         *mtime = st.mtime;              /* real host mtime, Unix seconds */
-    sp->mode = (st.ftype ? st.ftype : *isdir ? S_IFDIR : S_IFREG) |
-               (st.mode & 0777);
+    uint32_t pmode = st.mode & 07777;
+    if (*isdir && strcmp(key, "tmp") == 0 && (pmode & 01000) == 0)
+        pmode = 01777;
+    sp->mode = (st.ftype ? st.ftype : *isdir ? S_IFDIR : S_IFREG) | pmode;
+    sp->uid = st.uid;
+    sp->gid = st.gid;
     if (st.ftype)
         sp->rdev = st.rdev;
     return 0;
+}
+
+/* --- File permission checks --- */
+static int
+in_supp_groups(const struct lshared *sh, uint32_t gid)
+{
+    for (int i = 0; i < sh->ngroups; i++)
+        if (sh->groups[i] == gid)
+            return 1;
+    return 0;
+}
+
+/* Check whether the current process has `want` (ACC_R/W/X) on an object with
+ * (fuid, fgid, fmode, isdir). use_real uses real uid/gid (for access(2)). */
+static int
+may_access(uint32_t fuid, uint32_t fgid, uint32_t fmode, int isdir,
+           int want, int use_real)
+{
+    if (want == 0 || !lproc_cur)
+        return 1;
+    const struct lshared *sh = lproc_cur->sh;
+    uint32_t cuid = use_real ? sh->uid : sh->euid;
+    uint32_t cgid = use_real ? sh->gid : sh->egid;
+    if (cuid == 0) {
+        if ((want & ACC_X) && !isdir && (fmode & 0111) == 0)
+            return 0;
+        return 1;
+    }
+    uint32_t perms;
+    if (cuid == fuid)
+        perms = (fmode >> 6) & 7;
+    else if (cgid == fgid || in_supp_groups(sh, fgid))
+        perms = (fmode >> 3) & 7;
+    else
+        perms = fmode & 7;
+    return ((int)perms & want) == want;
+}
+
+/* Owner and mode of a directory on a path, remembered briefly. Every open by an
+ * unprivileged process checks each directory above the file, and each check is
+ * a 9P walk, getattr and clunk, which doubled the time of a compile. A change
+ * made in the guest bumps dirc_gen and drops everything; one made on the host
+ * side of a mount is seen when the entry expires. */
+#define DIRC_N       64
+#define DIRC_TTL_NS  1000000000ULL
+struct dirc {
+    char     key[RAMFS_NAME];
+    uint64_t gen, until;                /* until 0: unused */
+    uint32_t uid, gid, mode;
+};
+static struct dirc *dirc;
+
+/* Returns 0 with the owner and mode, -ENOTDIR for anything but a directory, or
+ * the lookup's error. */
+static int
+dir_meta(const char *key, uint32_t *uid, uint32_t *gid, uint32_t *mode)
+{
+    uint32_t h = 2166136261u;
+    for (const char *p = key; *p; p++)
+        h = (h ^ (uint8_t)*p) * 16777619u;
+    if (!dirc) {
+        dirc = kmalloc(DIRC_N * sizeof *dirc);
+        if (dirc)
+            memset(dirc, 0, DIRC_N * sizeof *dirc);
+    }
+    struct dirc *d = dirc ? &dirc[h % DIRC_N] : NULL;
+    uint64_t now = guest_mono_ns(), gen = dirc_gen;
+    if (d && d->until > now && d->gen == gen && strcmp(d->key, key) == 0) {
+        *uid = d->uid;
+        *gid = d->gid;
+        *mode = d->mode;
+        return 0;
+    }
+    int isdir = 0;
+    uint64_t sz, ino;
+    struct special sp;
+    long rc = meta_key_at(key, 1, &isdir, &sz, &ino, NULL, &sp);
+    if (rc != 0)
+        return (int)rc;
+    if (!isdir)
+        return -LERR_NOTDIR;
+    *uid = sp.uid;
+    *gid = sp.gid;
+    *mode = sp.mode ? (sp.mode & 07777) : 0755;
+    if (d && !proc_is_key(key) && !devfd_is_key(key)) {
+        /* gen is from before the lookup, which may have dropped the lock */
+        strlcpy(d->key, key, sizeof d->key);
+        d->gen = gen;
+        d->until = now + DIRC_TTL_NS;
+        d->uid = *uid;
+        d->gid = *gid;
+        d->mode = *mode;
+    }
+    return 0;
+}
+
+/* Check search (ACC_X) permission on every parent directory component of key. */
+static int
+may_search_path(const char *key, int use_real)
+{
+    if (!lproc_cur || !key || !key[0])
+        return 0;
+    const struct lshared *sh = lproc_cur->sh;
+    if ((use_real ? sh->uid : sh->euid) == 0)
+        return 0;
+    char pfx[RAMFS_NAME];
+    for (size_t i = 0; key[i]; i++) {
+        if (key[i] != '/')
+            continue;
+        if (i >= sizeof pfx)
+            return -LERR_NAMETOOLONG;
+        memcpy(pfx, key, i);
+        pfx[i] = 0;
+        uint32_t uid, gid, m;
+        int rc = dir_meta(pfx, &uid, &gid, &m);
+        if (rc == -LERR_NOTDIR)
+            return rc;
+        if (rc != 0)
+            continue;                   /* missing: the lookup itself says so */
+        if (!may_access(uid, gid, m, 1, ACC_X, use_real))
+            return -LERR_ACCES;
+    }
+    return 0;
+}
+
+/* Resolve a final overlay symlink like follow_link_key, checking search
+ * permission on the directories leading to every name on the way: the link's
+ * own as well as its target's. follow=0 checks the name as given. */
+static int
+walk_key(char *key, size_t n, int follow, int use_real)
+{
+    for (int depth = 0; depth < 16; depth++) {
+        int r = may_search_path(key, use_real);
+        if (r < 0)
+            return r;
+        if (!follow || !follow_link_once(key, n))
+            return 0;
+    }
+    return -LERR_LOOP;
+}
+
+/* Extract parent directory key of `key` into `out` (empty string for root). */
+static void
+parent_key(const char *key, char *out, size_t cap)
+{
+    const char *sl = NULL;
+    for (const char *p = key; *p; p++)
+        if (*p == '/')
+            sl = p;
+    if (!sl) {
+        out[0] = 0;
+        return;
+    }
+    size_t n = (size_t)(sl - key);
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, key, n);
+    out[n] = 0;
+}
+
+/* Check search permission along the path to `key`'s parent and write+search
+ * permission on the parent directory itself. Optionally returns parent uid/mode. */
+static int
+may_parent_write(const char *key, uint32_t *puid, uint32_t *pmode)
+{
+    if (puid) *puid = 0;
+    if (pmode) *pmode = 0755;
+    if (!lproc_cur)
+        return 0;
+    int sr = may_search_path(key, 0);
+    if (sr < 0)
+        return sr;
+    char pkey[RAMFS_NAME];
+    parent_key(key, pkey, sizeof pkey);
+    uint32_t uid, gid, m;
+    int rc = dir_meta(pkey, &uid, &gid, &m);
+    if (rc != 0)
+        return rc;
+    if (puid) *puid = uid;
+    if (pmode) *pmode = m;
+    if (!may_access(uid, gid, m, 1, ACC_W | ACC_X, 0))
+        return -LERR_ACCES;
+    return 0;
+}
+
+/* Sticky bit check on unlink/rmdir/rename: if the parent directory has 01000,
+ * only root, the directory owner, or the entry owner may remove/rename it. */
+static int
+may_sticky_remove(uint32_t dir_uid, uint32_t dir_mode, uint32_t ent_uid)
+{
+    if (!lproc_cur || lproc_cur->sh->euid == 0)
+        return 0;
+    if ((dir_mode & 01000) == 0)
+        return 0;
+    uint32_t me = lproc_cur->sh->euid;
+    if (me == dir_uid || me == ent_uid)
+        return 0;
+    return -LERR_PERM;
+}
+
+/* Whether the caller may take key's name out of its directory (unlink, rmdir,
+ * the source of a rename): the name must exist, and the directory must be
+ * writable and, if sticky, the entry or the directory must be the caller's. */
+static int
+may_remove(const char *key)
+{
+    int sr = may_search_path(key, 0);
+    if (sr < 0)
+        return sr;
+    int isdir;
+    uint64_t sz, ino;
+    struct special sp;
+    long rc = meta_key_at(key, 0, &isdir, &sz, &ino, NULL, &sp);
+    if (rc != 0)
+        return (int)rc;
+    uint32_t puid, pmode;
+    int pr = may_parent_write(key, &puid, &pmode);
+    return pr < 0 ? pr : may_sticky_remove(puid, pmode, sp.uid);
+}
+
+/* Whether the caller owns an object of owner fuid, or is root. */
+static int
+is_owner(uint32_t fuid)
+{
+    return lproc_cur->sh->euid == 0 || lproc_cur->sh->euid == fuid;
 }
 
 /* The common case: links followed, special files not told apart. Callers that
@@ -5903,8 +6344,9 @@ do_stat_path(const char *path, struct linux_stat *out, int follow)
         return -LERR_FAULT;
     char key[RAMFS_NAME];
     resolve_path(path, key, sizeof key);
-    if (follow)
-        follow_link_key(key, sizeof key);
+    int sr = walk_key(key, sizeof key, follow, 0);
+    if (sr < 0)
+        return sr;
     int isdir = 0;
     uint64_t size = 0, ino = 1, mtime = 0;
     struct special sp;
@@ -5912,6 +6354,8 @@ do_stat_path(const char *path, struct linux_stat *out, int follow)
 
     if (rc == 0) {
         fill_stat(out, isdir, size, ino, mtime);
+        out->st_uid = sp.uid;
+        out->st_gid = sp.gid;
         if (sp.mode) {
             out->st_mode = sp.mode;
             out->st_rdev = sp.rdev;
@@ -5934,10 +6378,16 @@ do_symlink(const char *target, const char *linkpath)
         return -LERR_EXIST;             /* the root always exists */
     if (proc_is_key(key))
         return -LERR_ACCES;
+    int sr = may_search_path(key, 0);
+    if (sr < 0)
+        return sr;
     int isdir;
     uint64_t sz, ino;
     if (meta_name(key, &isdir, &sz, &ino) == 0)
         return -LERR_EXIST;             /* overlay entry or bundle name taken */
+    int pr = may_parent_write(key, NULL, NULL);
+    if (pr < 0)
+        return pr;
     int ri = ramfs_create(key, 0);
     if (ri < 0)
         return -LERR_NOMEM;             /* overlay table full */
@@ -5949,6 +6399,7 @@ do_symlink(const char *target, const char *linkpath)
     memcpy(ramfs[ri].data, target, tl + 1);
     ramfs[ri].len = (uint32_t)tl;
     ramfs[ri].is_link = 1;
+    dirc_gen++;
     return 0;
 }
 
@@ -5963,8 +6414,17 @@ do_readlink(const char *path, char *ubuf, long bufsiz)
     resolve_path(path, key, sizeof key);
     devfd_to_proc(key, sizeof key);
     if (proc_is_key(key)) {
-        proc_resolve_links(key, sizeof key, 0);
+        int prc = proc_resolve_links(key, sizeof key, 0);
+        if (prc < 0)
+            return prc;
         if (proc_is_key(key)) {
+            if (key[4] == '/') {
+                const char *rest = NULL;
+                int pid = proc_parse_pos(key + 5, &rest);
+                struct lshared *sh = proc_find_sh(pid);
+                if (sh && rest && !proc_may_access(sh))
+                    return -LERR_ACCES;
+            }
             char target[RAMFS_NAME];
             int pt = proc_stat_leaf(key, NULL, target, sizeof target);
             if (pt == PROC_NONE)
@@ -5979,6 +6439,9 @@ do_readlink(const char *path, char *ubuf, long bufsiz)
             return n;
         }
     }
+    int sr = may_search_path(key, 0);
+    if (sr < 0)
+        return sr;
     int ri = ramfs_find(key);
     if (ri < 0) {
         int isdir;
@@ -6031,10 +6494,16 @@ do_mkdir(const char *path, long mode)
         return -LERR_EXIST;             /* the root always exists */
     if (proc_is_key(key))
         return strcmp(key, "proc") == 0 ? -LERR_EXIST : -LERR_ACCES;
+    int sr = may_search_path(key, 0);
+    if (sr < 0)
+        return sr;
     int isdir;
     uint64_t sz, ino;
     if (meta_name(key, &isdir, &sz, &ino) == 0)
         return -LERR_EXIST;
+    int pr = may_parent_write(key, NULL, NULL);
+    if (pr < 0)
+        return pr;
     uint32_t perm = (uint32_t)mode & 01777 & ~lproc_cur->sh->umask;
     if (under_rw_mount(key))            /* land the directory on the host */
         return create_9p_dir(key, perm);
@@ -6054,6 +6523,20 @@ same_perm(uint32_t have, long mode)
     return (have & 0777) == ((uint32_t)mode & 0777);
 }
 
+static long
+ram_chmod(struct ramfile *rf, long mode)
+{
+    const struct lshared *sh = lproc_cur->sh;
+    if (!is_owner(rf->uid))
+        return -LERR_PERM;
+    uint32_t nm = (uint32_t)mode & 07777;
+    if (sh->euid != 0 && sh->egid != rf->gid && !in_supp_groups(sh, rf->gid))
+        nm &= ~02000u;                  /* setgid only for one's own group */
+    rf->mode = nm;
+    dirc_gen++;
+    return 0;
+}
+
 /* chmod a path, following links. Overlay entries and bound sockets hold their
  * mode here; a writable host mount is changed over 9P (Tsetattr), which carries
  * only the low nine bits. Everything else is read-only. */
@@ -6063,24 +6546,29 @@ do_chmod(const char *path, long mode)
     char key[RAMFS_NAME];
     resolve_path(path, key, sizeof key);
     devfd_to_proc(key, sizeof key);
-    proc_resolve_links(key, sizeof key, 1);
-    follow_link_key(key, sizeof key);
+    int prc = proc_resolve_links(key, sizeof key, 1);
+    if (prc < 0)
+        return prc;
+    int sr = walk_key(key, sizeof key, 1, 0);
+    if (sr < 0)
+        return sr;
     if (proc_is_key(key))
         return -LERR_PERM;
     if (dev_lookup(key))
-        return same_perm(0666, mode) ? 0 : -LERR_PERM;
+        return is_owner(0) && same_perm(0666, mode) ? 0 : -LERR_PERM;
     if (dev_is_dir(key))
-        return same_perm(0755, mode) ? 0 : -LERR_PERM;
+        return is_owner(0) && same_perm(0755, mode) ? 0 : -LERR_PERM;
 
     int ri = ramfs_find(key);
     if (ri >= 0) {
         if (ramfs[ri].is_link)
             return -LERR_LOOP;
-        ramfs[ri].mode = (uint32_t)mode & 07777;
-        return 0;
+        return ram_chmod(&ramfs[ri], mode);
     }
     int su = usock_bound_key(key);
     if (su >= 0) {
+        if (lproc_cur->sh->euid != 0 && lproc_cur->sh->euid != usocks[su].uid)
+            return -LERR_PERM;
         usocks[su].mode = (uint32_t)mode & 07777;
         return 0;
     }
@@ -6090,12 +6578,16 @@ do_chmod(const char *path, long mode)
         /* A directory implied by the overlay files below it: make it real. */
         if (key[0] != 0 && !ramfs_has_desc(key))
             return -LERR_NOENT;
+        if (!is_owner(0))
+            return -LERR_PERM;
         ri = ramfs_create(key, 1);
         if (ri < 0)
             return -LERR_NOMEM;
         ramfs[ri].mode = (uint32_t)mode & 07777;
         return 0;
     }
+    if (!is_owner(st.uid))
+        return -LERR_PERM;
     if (!under_rw_mount(key))
         return same_perm(st.mode, mode) ? 0 : -LERR_ROFS;
     uint32_t fid = fid_alloc();
@@ -6104,6 +6596,7 @@ do_chmod(const char *path, long mode)
     long rc = -LERR_NOENT;
     if (ns_walk(key, fid) == 0)
         rc = p9_chmod(fid, (uint32_t)mode & 0777) == 0 ? 0 : -LERR_PERM;
+    dirc_gen++;
     p9_clunk(fid);
     fid_release(fid);
     return rc;
@@ -6115,6 +6608,96 @@ do_umask(long mask)
     uint32_t old = lproc_cur->sh->umask;
     lproc_cur->sh->umask = (uint32_t)mask & 0777;
     return (long)old;
+}
+
+/* Only root gives a file away; its owner may move it to a group of theirs. A
+ * change drops set-id bits, whoever makes it, except on a directory. */
+static int
+chown_apply(uint32_t *fuid, uint32_t *fgid, uint32_t *fmode, int isdir,
+            uint32_t nuid, uint32_t ngid)
+{
+    const struct lshared *sh = lproc_cur->sh;
+    int setu = nuid != (uint32_t)-1, setg = ngid != (uint32_t)-1;
+
+    if (sh->euid != 0 && (setu || setg)) {
+        if (sh->euid != *fuid || (setu && nuid != *fuid))
+            return -LERR_PERM;
+        if (setg && ngid != *fgid && ngid != sh->egid &&
+            !in_supp_groups(sh, ngid))
+            return -LERR_PERM;
+    }
+    if (setu)
+        *fuid = nuid;
+    if (setg)
+        *fgid = ngid;
+    if (!isdir)
+        *fmode &= (*fmode & 010) ? ~06000u : ~04000u;
+    dirc_gen++;
+    return 0;
+}
+
+static long
+do_chown(const char *path, uint32_t uid, uint32_t gid, int follow)
+{
+    char key[RAMFS_NAME];
+    resolve_path(path, key, sizeof key);
+    devfd_to_proc(key, sizeof key);
+    int prc = proc_resolve_links(key, sizeof key, follow);
+    if (prc < 0)
+        return prc;
+    int sr = walk_key(key, sizeof key, follow, 0);
+    if (sr < 0)
+        return sr;
+    if (proc_is_key(key) || under_rw_mount(key))
+        return -LERR_PERM;
+    int ri = ramfs_find(key);
+    if (ri >= 0)
+        return chown_apply(&ramfs[ri].uid, &ramfs[ri].gid, &ramfs[ri].mode,
+                           ramfs[ri].is_dir, uid, gid);
+    int su = usock_bound_key(key);
+    if (su >= 0)
+        return chown_apply(&usocks[su].uid, &usocks[su].gid, &usocks[su].mode,
+                           0, uid, gid);
+    int isdir;
+    uint64_t sz, ino;
+    if (meta_name(key, &isdir, &sz, &ino) == 0)
+        return -LERR_ROFS;
+    return -LERR_NOENT;
+}
+
+static long
+do_fchownat(long dirfd, uint64_t upath, uint32_t uid, uint32_t gid, long flags)
+{
+    char pb[UPATH_MAX], ab[RAMFS_NAME];
+    long e;
+    const char *up = user_path(upath, pb, &e);
+    if (!up)
+        return e;
+    const char *p = at_path(dirfd, up, ab, sizeof ab, &e);
+    if (e)
+        return e;
+    return do_chown(p, uid, gid, !(flags & 0x100)); /* AT_SYMLINK_NOFOLLOW */
+}
+
+static long
+do_fchown(long fd, uint32_t uid, uint32_t gid)
+{
+    struct lfd *f = fd_get(fd);
+    if (!f)
+        return -LERR_BADF;
+    if (f->kind == FD_RAM)
+        return chown_apply(&ramfs[f->ridx].uid, &ramfs[f->ridx].gid,
+                           &ramfs[f->ridx].mode, 0, uid, gid);
+    if (f->kind == FD_SOCK)
+        return chown_apply(&usocks[f->sidx].uid, &usocks[f->sidx].gid,
+                           &usocks[f->sidx].mode, 0, uid, gid);
+    if (f->kind == FD_DIR) {
+        char p[RAMFS_NAME + 1];
+        p[0] = '/';
+        strlcpy(p + 1, f->of->dpath, sizeof p - 1);
+        return do_chown(p, uid, gid, 1);
+    }
+    return -LERR_PERM;
 }
 
 static long
@@ -6137,10 +6720,8 @@ do_fchmod(long fd, long mode)
     struct lfd *f = fd_get(fd);
     if (!f)
         return -LERR_BADF;
-    if (f->kind == FD_RAM) {
-        ramfs[f->ridx].mode = (uint32_t)mode & 07777;
-        return 0;
-    }
+    if (f->kind == FD_RAM)
+        return ram_chmod(&ramfs[f->ridx], mode);
     if (f->kind == FD_DIR) {
         char p[RAMFS_NAME + 1];
         p[0] = '/';
@@ -6148,6 +6729,10 @@ do_fchmod(long fd, long mode)
         return do_chmod(p, mode);
     }
     if (f->kind == FD_9P) {             /* by fid, so a renamed file still works */
+        uint32_t uid, gid;
+        fd_file_mode(f, &uid, &gid);
+        if (!is_owner(uid))
+            return -LERR_PERM;
         if (!under_rw_mount(f->of->dpath))
             return same_perm(f->mode, mode) ? 0 : -LERR_ROFS;
         return p9_chmod(f->p9fid, (uint32_t)mode & 0777) == 0 ? 0 : -LERR_PERM;
@@ -6166,6 +6751,9 @@ do_rmdir(const char *path)
     resolve_path(path, key, sizeof key);
     if (key[0] == 0 || proc_is_key(key))
         return -LERR_ACCES;
+    int pr = may_remove(key);
+    if (pr < 0)
+        return pr;
     if (ramfs_has_desc(key))
         return -LERR_NOTEMPTY;
     int ri = ramfs_find(key);
@@ -6208,19 +6796,40 @@ do_rename(const char *oldp, const char *newp)
     if (ok[0] == 0 || nk[0] == 0 || proc_is_key(ok) || proc_is_key(nk))
         return -LERR_ACCES;
 
+    int pr = may_remove(ok);
+    if (pr < 0)
+        return pr;
+    int nisdir, oisdir;
+    uint64_t sz, ino;
+    struct special sp;
+    /* The destination is an entry to remove if it exists, a new one if not. */
+    pr = may_search_path(nk, 0);
+    if (pr == 0)
+        pr = meta_name(nk, &nisdir, &sz, &ino) == 0
+                 ? may_remove(nk) : may_parent_write(nk, NULL, NULL);
+    if (pr < 0)
+        return pr;
+    /* Moving a directory to a new parent rewrites its "..". */
+    long rc = meta_key_at(ok, 0, &oisdir, &sz, &ino, NULL, &sp);
+    if (rc != 0)
+        return rc;
+    if (oisdir) {
+        char op[RAMFS_NAME], np[RAMFS_NAME];
+        parent_key(ok, op, sizeof op);
+        parent_key(nk, np, sizeof np);
+        uint32_t m = sp.mode ? (sp.mode & 07777) : 0755;
+        if (strcmp(op, np) != 0 && !may_access(sp.uid, sp.gid, m, 1, ACC_W, 0))
+            return -LERR_ACCES;
+    }
+
     int ri = ramfs_find(ok);
     if (ri < 0) {
-        int isdir;
-        uint64_t sz, ino;
-        if (meta_name(ok, &isdir, &sz, &ino) == 0) {
-            /* The source is on a backend, not the overlay. If both paths are on a
-             * writable host mount, rename there over 9P; otherwise it is a move
-             * off a read-only mount, which cannot be done. */
-            if (under_rw_mount(ok) && under_rw_mount(nk))
-                return rename_9p(ok, nk);
-            return -LERR_XDEV;
-        }
-        return -LERR_NOENT;
+        /* The source is on a backend, not the overlay. If both paths are on a
+         * writable host mount, rename there over 9P; otherwise it is a move off
+         * a read-only mount, which cannot be done. */
+        if (under_rw_mount(ok) && under_rw_mount(nk))
+            return rename_9p(ok, nk);
+        return -LERR_XDEV;
     }
 
     int di = ramfs_find(nk);            /* overwrite an existing destination */
@@ -6245,7 +6854,132 @@ do_rename(const char *oldp, const char *newp)
         }
     }
     ramfs_rename_entry(ri, nk);
+    dirc_gen++;
     return 0;
+}
+
+/* What a utimensat times argument asks for: 1 for "now" on both, 2 for a given
+ * time, 0 for nothing (UTIME_OMIT twice), or -EFAULT. */
+static int
+utimes_kind(uint64_t utimes)
+{
+    int64_t ts[4];
+    if (!utimes)
+        return 1;
+    if (copy_from_user(ts, utimes, sizeof ts) < 0)
+        return -LERR_FAULT;
+    if (ts[1] == 0x3ffffffe && ts[3] == 0x3ffffffe)     /* UTIME_OMIT */
+        return 0;
+    return ts[1] == 0x3fffffff && ts[3] == 0x3fffffff ? 1 : 2;  /* UTIME_NOW */
+}
+
+/* "Now" needs ownership or write permission; a given time needs ownership. */
+static long
+may_utimes(int kind, uint32_t uid, uint32_t gid, uint32_t mode)
+{
+    if (is_owner(uid))
+        return 0;
+    if (kind != 1)
+        return -LERR_PERM;
+    return may_access(uid, gid, mode & 07777, 0, ACC_W, 0) ? 0 : -LERR_ACCES;
+}
+
+/* utimensat/futimens: set a file's timestamps. A host-mount file keeps its own
+ * host mtime (times are not pushed back over 9P), so for those this succeeds
+ * without changing anything, which is all a build's `touch` of a freshly
+ * written dependency file needs. An overlay file's mtime is stamped so a later
+ * make still sees it as current. Both forms are accepted: the path form (a
+ * dirfd and a user path pointer) and the fd form (a NULL user path, i.e.
+ * futimens on the dirfd). The requested times are not honored precisely, only
+ * "now". Kept out of the syscall dispatch so its path buffers do not add to
+ * that function's single -O0 stack frame. */
+static long
+do_utimensat(long dirfd, uint64_t upath, uint64_t utimes, long flags)
+{
+    int kind = utimes_kind(utimes);
+    if (kind <= 0)
+        return kind;                            /* a fault, or nothing to set */
+    if (upath == 0) {                           /* futimens(fd) */
+        struct lfd *f = fd_get(dirfd);
+        if (!f)
+            return -LERR_BADF;
+        if (f->kind == FD_RAM || f->kind == FD_9P || f->kind == FD_DIR) {
+            uint32_t uid, gid, m = fd_file_mode(f, &uid, &gid);
+            long r = may_utimes(kind, uid, gid, m);
+            if (r < 0)
+                return r;
+        }
+        if (f->kind == FD_RAM)
+            ramfs[f->ridx].mtime = fs_stamp();
+        return 0;
+    }
+    char pb[UPATH_MAX], ab[RAMFS_NAME], kb[RAMFS_NAME];
+    long e;
+    const char *up = user_path(upath, pb, &e);
+    if (!up)
+        return e;
+    const char *p = at_path(dirfd, up, ab, sizeof ab, &e);
+    if (e)
+        return e;
+    resolve_path(p, kb, sizeof kb);
+    int sr = walk_key(kb, sizeof kb, !(flags & 0x100), 0); /* SYMLINK_NOFOLLOW */
+    if (sr < 0)
+        return sr;
+    int isdir;
+    uint64_t sz, ino;
+    struct special sp;
+    long rc = meta_key_at(kb, !(flags & 0x100), &isdir, &sz, &ino, NULL, &sp);
+    if (rc != 0)
+        return rc;
+    uint32_t m = dev_lookup(kb) ? 0666 : sp.mode ? sp.mode & 07777
+                                                 : isdir ? 0755 : 0644;
+    rc = may_utimes(kind, sp.uid, sp.gid, m);
+    if (rc < 0)
+        return rc;
+    int ri = ramfs_find(kb);
+    if (ri >= 0)
+        ramfs[ri].mtime = fs_stamp();
+    return 0;                                   /* host/bundle files keep mtime */
+}
+
+/* access(2) on a path, with the real or the effective ids. */
+static long
+do_access(const char *path, int want, int use_real)
+{
+    char key[RAMFS_NAME];
+    resolve_path(path, key, sizeof key);
+    int sr = walk_key(key, sizeof key, 1, use_real);
+    if (sr < 0)
+        return sr;
+    int isdir = 0;
+    uint64_t size = 0, ino = 0;
+    struct special sp;
+    long r = meta_key_at(key, 1, &isdir, &size, &ino, NULL, &sp);
+    if (r < 0)
+        return r;
+    uint32_t m = dev_lookup(key) ? 0666 : sp.mode ? sp.mode & 07777
+                                                  : isdir ? 0755 : 0644;
+    return may_access(sp.uid, sp.gid, m, isdir, want, use_real)
+               ? 0 : -LERR_ACCES;
+}
+
+/* Whether key, once links are followed, is a directory the caller may enter. */
+static long
+may_enter_dir(char *key, size_t n)
+{
+    int sr = walk_key(key, n, 1, 0);
+    if (sr < 0)
+        return sr;
+    int isdir;
+    uint64_t size, ino;
+    struct special sp;
+    long r = meta_key_at(key, 1, &isdir, &size, &ino, NULL, &sp);
+    if (r < 0)
+        return r;
+    if (!isdir)
+        return -LERR_NOTDIR;
+    return may_access(sp.uid, sp.gid, sp.mode ? sp.mode & 07777 : 0755, 1,
+                      ACC_X, 0) ? 0 : -LERR_ACCES;
 }
 
 /* The subset of struct statx the basic-stats mask needs, padded to the kernel's
@@ -6287,22 +7021,34 @@ struct linux_statx {
  * again, since a chmod by path or through another descriptor may have changed
  * it; elsewhere the mode cannot change after open. */
 static uint32_t
-fd_file_mode(struct lfd *f)
+fd_file_mode(struct lfd *f, uint32_t *uid, uint32_t *gid)
 {
-    if (f->kind == FD_RAM)
+    *uid = *gid = 0;
+    if (f->kind == FD_RAM) {
+        *uid = ramfs[f->ridx].uid;
+        *gid = ramfs[f->ridx].gid;
         return S_IFREG | ramfs[f->ridx].mode;
+    }
     if (f->kind == FD_DIR) {
         int isdir;
         uint64_t size, ino;
         struct special sp;
         if (meta_key_at(f->of->dpath, 1, &isdir, &size, &ino, NULL, &sp) == 0 &&
-            isdir && sp.mode)
+            isdir && sp.mode) {
+            *uid = sp.uid;
+            *gid = sp.gid;
             return sp.mode;
+        }
         return S_IFDIR | 0755;
     }
     struct p9_stat st;
-    if (under_rw_mount(f->of->dpath) && p9_stat(f->p9fid, &st) == 0)
+    if (under_rw_mount(f->of->dpath) && p9_stat(f->p9fid, &st) == 0) {
         f->mode = st.mode & 0777;
+        f->uid = st.uid;
+        f->gid = st.gid;
+    }
+    *uid = f->uid;
+    *gid = f->gid;
     return S_IFREG | f->mode;
 }
 
@@ -6337,8 +7083,9 @@ do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
     if (path && path[0]) {
         char key[RAMFS_NAME];
         resolve_path(path, key, sizeof key);
-        if (!(flags & AT_SYMLINK_NOFOLLOW))
-            follow_link_key(key, sizeof key);
+        int sr = walk_key(key, sizeof key, !(flags & AT_SYMLINK_NOFOLLOW), 0);
+        if (sr < 0)
+            return sr;
         long rc = meta_key_at(key, !(flags & AT_SYMLINK_NOFOLLOW), &isdir, &size,
                               &ino, &mtime, &sp);
         if (rc != 0)
@@ -6354,7 +7101,7 @@ do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
         } else if (f->kind == FD_RAM) {
             size = ramfs[f->ridx].len;
             ino = (uint64_t)(0x10000 + f->ridx);
-            sp.mode = fd_file_mode(f);
+            sp.mode = fd_file_mode(f, &sp.uid, &sp.gid);
         } else if (f->kind == FD_PROC) {
             size = f->pbuf ? f->pbuf->len : 0;
             ino = f->ino;
@@ -6366,12 +7113,14 @@ do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
             size = f->size;
             ino = f->ino;
             if (f->kind == FD_DIR || f->kind == FD_9P)
-                sp.mode = fd_file_mode(f);
+                sp.mode = fd_file_mode(f, &sp.uid, &sp.gid);
         }
     } else {
         return -LERR_NOENT;
     }
     fill_statx(out, isdir, size, ino, mtime);
+    out->stx_uid = sp.uid;
+    out->stx_gid = sp.gid;
     if (sp.mode) {
         out->stx_mode = (uint16_t)sp.mode;
         out->stx_rdev_major = (sp.rdev >> 8) & P9_MAJOR_MAX;
@@ -6412,7 +7161,7 @@ do_fstat(long fd, struct linux_stat *out)
     }
     if (f->kind == FD_RAM) {
         fill_stat(out, 0, ramfs[f->ridx].len, (uint64_t)(0x10000 + f->ridx), 0);
-        out->st_mode = fd_file_mode(f);
+        out->st_mode = fd_file_mode(f, &out->st_uid, &out->st_gid);
         return 0;
     }
     if (f->kind == FD_PROC) {
@@ -6427,7 +7176,7 @@ do_fstat(long fd, struct linux_stat *out)
     }
     fill_stat(out, f->kind == FD_DIR, f->size, f->ino, 0);
     if (f->kind == FD_DIR || f->kind == FD_9P)
-        out->st_mode = fd_file_mode(f);
+        out->st_mode = fd_file_mode(f, &out->st_uid, &out->st_gid);
     return 0;
 }
 
@@ -6815,6 +7564,7 @@ sh_alloc(void)
             continue;
         memset(&shareds[i], 0, sizeof shareds[i]);
         shareds[i].used = 1;
+        shareds[i].dumpable = 1;
         return &shareds[i];
     }
     return NULL;
@@ -7033,6 +7783,10 @@ do_fork(void)
     csh->gid = parent->sh->gid;
     csh->egid = parent->sh->egid;
     csh->sgid = parent->sh->sgid;
+    csh->ngroups = parent->sh->ngroups;
+    memcpy(csh->groups, parent->sh->groups,
+           (size_t)csh->ngroups * sizeof csh->groups[0]);
+    csh->dumpable = parent->sh->dumpable;
     csh->pgid = parent->sh->pgid;
     csh->sid = parent->sh->sid;
     csh->umask = parent->sh->umask;
@@ -7207,6 +7961,10 @@ do_spawn_vfork(uint64_t flags, uint64_t child_stack)
     csh->gid = parent->sh->gid;
     csh->egid = parent->sh->egid;
     csh->sgid = parent->sh->sgid;
+    csh->ngroups = parent->sh->ngroups;
+    memcpy(csh->groups, parent->sh->groups,
+           (size_t)csh->ngroups * sizeof csh->groups[0]);
+    csh->dumpable = parent->sh->dumpable;
     csh->pgid = parent->sh->pgid;
     csh->sid = parent->sh->sid;
     csh->umask = parent->sh->umask;
@@ -7936,6 +8694,23 @@ wake_process_threads(const struct lshared *sh)
             task_wake(procs[i].task_id);
 }
 
+/* Linux signal-sending permission check (check_kill_permission):
+ * root, same process, caller real or effective UID matches target real or
+ * saved UID, or SIGCONT within the same session. */
+static int
+kill_may_signal(const struct lshared *target, int sig)
+{
+    const struct lshared *me = lproc_cur->sh;
+    if (me == target || me->euid == 0)
+        return 1;
+    if (me->euid == target->uid || me->euid == target->suid ||
+        me->uid  == target->uid || me->uid  == target->suid)
+        return 1;
+    if (sig == SIGCONT && me->sid == target->sid)
+        return 1;
+    return 0;
+}
+
 /* kill(pid, sig): post a process-directed signal. sig 0 is an existence probe.
  * Only pid > 0 (a specific process) is supported; process-group forms are
  * accepted as a no-op. */
@@ -7949,6 +8724,8 @@ do_kill(int pid, int sig)
     struct lshared *sh = proc_by_pid(pid);
     if (!sh)
         return -LERR_SRCH;
+    if (!kill_may_signal(sh, sig))
+        return -LERR_PERM;
     if (sig == 0)
         return 0;                       /* existence check only */
     sh->sig_pending |= SIGBIT(sig);
@@ -7957,15 +8734,19 @@ do_kill(int pid, int sig)
 }
 
 /* tgkill(tgid, tid, sig): post a thread-directed signal (raise and abort route
- * here). tgid is accepted but not cross-checked against the thread's process. */
+ * here). tgid <= 0 (tkill) skips the process cross-check. */
 static long
-do_tgkill(int tid, int sig)
+do_tgkill(int tgid, int tid, int sig)
 {
     if (sig < 0 || sig > NSIG)
         return -LERR_INVAL;
     struct lproc *t = thread_by_tid(tid);
     if (!t || t->exited)
         return -LERR_SRCH;
+    if (tgid > 0 && t->sh->pid != tgid)
+        return -LERR_SRCH;
+    if (!kill_may_signal(t->sh, sig))
+        return -LERR_PERM;
     if (sig == 0)
         return 0;
     t->sig_pending |= SIGBIT(sig);
@@ -8456,8 +9237,18 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
          * into a fresh region exactly as glibc's own fallback does on ENOSYS.
          * Report ENOSYS quietly and let glibc do the copy. */
         return -LERR_NOSYS;
-    case SYS_getgroups:
-        return 0;                       /* no supplementary groups */
+    case SYS_getgroups: {
+        int size = (int)a1;
+        int n = lproc_cur->sh->ngroups;
+        if (size == 0)
+            return n;
+        if (size < 0 || size < n)
+            return -LERR_INVAL;
+        if (n > 0 && copy_to_user((uint64_t)a2, lproc_cur->sh->groups,
+                                  (size_t)n * sizeof(uint32_t)) < 0)
+            return -LERR_FAULT;
+        return n;
+    }
     case SYS_getpgrp:
         return lproc_cur->sh->pgid;
     case SYS_getpgid: {
@@ -8509,12 +9300,20 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return do_fchmod(a1, a2);
     case SYS_fchmodat:
         return do_fchmodat(a1, (uint64_t)a2, a3);
+#ifdef SYS_chown
+    case SYS_chown:
+        return do_fchownat(AT_FDCWD, (uint64_t)a1, (uint32_t)a2, (uint32_t)a3, 0);
+#endif
+    case SYS_fchown:
+        return do_fchown(a1, (uint32_t)a2, (uint32_t)a3);
+    case SYS_fchownat:
+        return do_fchownat(a1, (uint64_t)a2, (uint32_t)a3, (uint32_t)a4, a5);
     case SYS_utimensat:
         /* The path buffers live in the helper's own frame, not this giant
          * dispatch function's (-O0 sums every case's locals onto one frame, so
          * an extra kilobyte here can overflow the syscall kstack under a
          * preemption interrupt). */
-        return do_utimensat(a1, (uint64_t)a2);
+        return do_utimensat(a1, (uint64_t)a2, (uint64_t)a3, a4);
     case SYS_dup: {
         struct lfd *f = fd_get(a1);
         if (!f)
@@ -8559,12 +9358,17 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
     case SYS_setuid: {
         struct lshared *sh = lproc_cur->sh;
         uint32_t id = (uint32_t)a1;
+        uint32_t old = sh->euid;
         if (sh->euid == 0) {
             sh->uid = sh->euid = sh->suid = id;
+            if (sh->euid != old)
+                sh->dumpable = 0;
             return 0;
         }
         if (id == sh->uid || id == sh->suid) {
             sh->euid = id;
+            if (sh->euid != old)
+                sh->dumpable = 0;
             return 0;
         }
         return -LERR_PERM;
@@ -8572,12 +9376,17 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
     case SYS_setgid: {
         struct lshared *sh = lproc_cur->sh;
         uint32_t id = (uint32_t)a1;
+        uint32_t old = sh->egid;
         if (sh->euid == 0) {
             sh->gid = sh->egid = sh->sgid = id;
+            if (sh->egid != old)
+                sh->dumpable = 0;
             return 0;
         }
         if (id == sh->gid || id == sh->sgid) {
             sh->egid = id;
+            if (sh->egid != old)
+                sh->dumpable = 0;
             return 0;
         }
         return -LERR_PERM;
@@ -8600,6 +9409,8 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         if (ruid != (uint32_t)-1 ||
             (euid != (uint32_t)-1 && euid != old_euid))
             sh->suid = sh->euid;
+        if (sh->euid != old_euid)
+            sh->dumpable = 0;
         return 0;
     }
     case SYS_setregid: {
@@ -8620,6 +9431,8 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         if (rgid != (uint32_t)-1 ||
             (egid != (uint32_t)-1 && egid != old_egid))
             sh->sgid = sh->egid;
+        if (sh->egid != old_egid)
+            sh->dumpable = 0;
         return 0;
     }
     case SYS_setresuid: {
@@ -8633,9 +9446,12 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
             if (s != (uint32_t)-1 && s != sh->uid && s != sh->euid && s != sh->suid)
                 return -LERR_PERM;
         }
+        uint32_t old_euid = sh->euid;
         if (r != (uint32_t)-1) sh->uid = r;
         if (e != (uint32_t)-1) sh->euid = e;
         if (s != (uint32_t)-1) sh->suid = s;
+        if (sh->euid != old_euid)
+            sh->dumpable = 0;
         return 0;
     }
     case SYS_setresgid: {
@@ -8649,18 +9465,37 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
             if (s != (uint32_t)-1 && s != sh->gid && s != sh->egid && s != sh->sgid)
                 return -LERR_PERM;
         }
+        uint32_t old_egid = sh->egid;
         if (r != (uint32_t)-1) sh->gid = r;
         if (e != (uint32_t)-1) sh->egid = e;
         if (s != (uint32_t)-1) sh->sgid = s;
+        if (sh->egid != old_egid)
+            sh->dumpable = 0;
         return 0;
     }
-    case SYS_setgroups:
-        return lproc_cur->sh->euid == 0 ? 0 : -LERR_PERM;
+    case SYS_setgroups: {
+        struct lshared *sh = lproc_cur->sh;
+        if (sh->euid != 0)
+            return -LERR_PERM;
+        int size = (int)a1;
+        if (size < 0 || size > LINUX_NGROUPS)
+            return -LERR_INVAL;
+        if (size > 0) {
+            uint32_t tmp[LINUX_NGROUPS];
+            if (copy_from_user(tmp, (uint64_t)a2,
+                               (size_t)size * sizeof(uint32_t)) < 0)
+                return -LERR_FAULT;
+            memcpy(sh->groups, tmp, (size_t)size * sizeof(uint32_t));
+        }
+        sh->ngroups = (uint8_t)size;
+        return 0;
+    }
     case SYS_setpgid: {
         int pid = (int)a1;
         int pgid = (int)a2;
+        struct lshared *me = lproc_cur->sh;
         if (pid == 0)
-            pid = lproc_cur->sh->pid;
+            pid = me->pid;
         if (pgid == 0)
             pgid = pid;
         if (pgid < 0)
@@ -8668,14 +9503,39 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         struct lshared *sh = proc_by_pid(pid);
         if (!sh)
             return -LERR_SRCH;
+        if (sh != me && sh->parent != me->pid)
+            return -LERR_SRCH;
+        if (sh->sid != me->sid)
+            return -LERR_PERM;
+        if (pgid != sh->pid) {
+            int found = 0;
+            for (int i = 0; i < LINUX_NPROC; i++) {
+                if (shareds[i].used && !shareds[i].exited &&
+                    shareds[i].sid == me->sid && shareds[i].pgid == pgid) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+                return -LERR_PERM;
+        }
         sh->pgid = pgid;
         return 0;
     }
     case SYS_setsid:
         lproc_cur->sh->sid = lproc_cur->sh->pgid = lproc_cur->sh->pid;
         return lproc_cur->sh->sid;
-    case SYS_prctl:
+    case SYS_prctl: {
+        if (a1 == 3)                    /* PR_GET_DUMPABLE */
+            return lproc_cur->sh->dumpable;
+        if (a1 == 4) {                  /* PR_SET_DUMPABLE */
+            if (a2 != 0 && a2 != 1)
+                return -LERR_INVAL;
+            lproc_cur->sh->dumpable = (uint8_t)a2;
+            return 0;
+        }
         return 0;                       /* accept and ignore */
+    }
     case SYS_getcwd: {
         /* Return the absolute cwd: a leading slash then the stored key. The
          * syscall's return value is the length including the NUL terminator. */
@@ -8707,12 +9567,9 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
             cwd_key[0] = 0;             /* the root */
             return 0;
         }
-        int isdir;
-        uint64_t size, ino;
-        if (meta_key(key, &isdir, &size, &ino, NULL) < 0)
-            return -LERR_NOENT;
-        if (!isdir)
-            return -LERR_NOTDIR;
+        long r = may_enter_dir(key, sizeof key);
+        if (r < 0)
+            return r;
         size_t i = 0;
         while (key[i] && i < sizeof cwd_key - 1) {
             cwd_key[i] = key[i];
@@ -8732,6 +9589,13 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
             return -LERR_BADF;
         if (f->kind != FD_DIR || !f->of)
             return -LERR_NOTDIR;
+        int isdir;
+        uint64_t size, ino;
+        struct special sp;
+        if (meta_key_at(f->of->dpath, 1, &isdir, &size, &ino, NULL, &sp) == 0 &&
+            !may_access(sp.uid, sp.gid, sp.mode ? sp.mode & 07777 : 0755, 1,
+                        ACC_X, 0))
+            return -LERR_ACCES;
         size_t i = 0;
         while (f->of->dpath[i] && i < sizeof cwd_key - 1) {
             cwd_key[i] = f->of->dpath[i];
@@ -8819,8 +9683,14 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         resolve_path(upath, ukey, sizeof ukey);
         if (proc_is_key(ukey))
             return -LERR_ACCES;
-        if (ramfs_remove(ukey) == 0)
+        int pr = may_remove(ukey);
+        if (pr < 0)
+            return pr;
+        int uri = ramfs_find(ukey);
+        if (uri >= 0) {
+            ramfs_remove(ukey);
             return 0;
+        }
         int isdir;
         uint64_t size, ino;
         if (under_rw_mount(ukey)) {     /* land the removal on the host mount */
@@ -8889,33 +9759,25 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return do_rename(op, np);
     }
     case SYS_access: {
-        /* access(path, mode): path is the first argument. The dynamic linker
-         * probes /etc/ld.so.cache and candidate library directories this way. */
         char pb[UPATH_MAX];
         long e;
         const char *up = user_path((uint64_t)a1, pb, &e);
         if (!up)
             return e;
-        int isdir;
-        uint64_t size, ino;
-        long r = meta_path(up, &isdir, &size, &ino, NULL);
-        return r < 0 ? r : 0;
+        return do_access(up, (int)(a2 & 7), 1);
     }
     case SYS_faccessat:
     case SYS_faccessat2: {
-        /* faccessat(dirfd, path, mode, ...): modes are not enforced, so an
-         * existing path is accessible for any mode. dirfd is ignored: a relative
-         * path is taken from the cwd. make checks its shell this way before
-         * execve. */
-        char pb[UPATH_MAX];
+        char pb[UPATH_MAX], ab[RAMFS_NAME];
         long e;
         const char *up = user_path((uint64_t)a2, pb, &e);
         if (!up)
             return e;
-        int isdir;
-        uint64_t size, ino;
-        long r = meta_path(up, &isdir, &size, &ino, NULL);
-        return r < 0 ? r : 0;
+        const char *p = at_path(a1, up, ab, sizeof ab, &e);
+        if (e)
+            return e;
+        int use_real = (nr == SYS_faccessat2 && (a4 & 0x200)) ? 0 : 1; /* AT_EACCESS */
+        return do_access(p, (int)(a3 & 7), use_real);
     }
     case SYS_fcntl: {
         /* Every command first validates the fd: a closed fd is EBADF. This
@@ -9032,10 +9894,10 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return do_kill((int)a1, (int)a2);
     case SYS_tkill:
         /* tkill(tid, sig): the two-argument form musl's raise and abort use. */
-        return do_tgkill((int)a1, (int)a2);
+        return do_tgkill(-1, (int)a1, (int)a2);
     case SYS_tgkill:
         /* tgkill(tgid, tid, sig): the three-argument thread-directed form. */
-        return do_tgkill((int)a2, (int)a3);
+        return do_tgkill((int)a1, (int)a2, (int)a3);
     case SYS_rt_sigaction:
         return do_rt_sigaction((int)a1, (uint64_t)a2, (uint64_t)a3);
     case SYS_rt_sigprocmask:
@@ -9178,11 +10040,15 @@ build_stack_vec(const char *const *argv, int argc,
     blk[w++] = AT_EXECFN; blk[w++] = (uintptr_t)argp[0];
     blk[w++] = AT_PAGESZ; blk[w++] = VM_PAGE;
     blk[w++] = AT_RANDOM; blk[w++] = (uintptr_t)rnd;
+    uint32_t auid = lproc_cur ? lproc_cur->sh->uid : 0;
+    uint32_t aeuid = lproc_cur ? lproc_cur->sh->euid : 0;
+    uint32_t agid = lproc_cur ? lproc_cur->sh->gid : 0;
+    uint32_t aegid = lproc_cur ? lproc_cur->sh->egid : 0;
     blk[w++] = AT_SECURE; blk[w++] = 0;
-    blk[w++] = AT_UID;    blk[w++] = 0;
-    blk[w++] = AT_EUID;   blk[w++] = 0;
-    blk[w++] = AT_GID;    blk[w++] = 0;
-    blk[w++] = AT_EGID;   blk[w++] = 0;
+    blk[w++] = AT_UID;    blk[w++] = auid;
+    blk[w++] = AT_EUID;   blk[w++] = aeuid;
+    blk[w++] = AT_GID;    blk[w++] = agid;
+    blk[w++] = AT_EGID;   blk[w++] = aegid;
     blk[w++] = AT_HWCAP;  blk[w++] = 0;
     blk[w++] = AT_NULL;   blk[w++] = 0;
 
@@ -9286,6 +10152,25 @@ load_program(uint32_t fid, struct elf_info *exe, struct elf_info *interp,
     return 0;
 }
 
+/* Whether the caller may execute key, following links in place. Checked for the
+ * program and for each "#!" interpreter. */
+static long
+may_exec(char *key, size_t n)
+{
+    int sr = walk_key(key, n, 1, 0);
+    if (sr < 0)
+        return sr;
+    int isdir;
+    uint64_t sz, ino;
+    struct special sp;
+    long rc = meta_key_at(key, 1, &isdir, &sz, &ino, NULL, &sp);
+    if (rc < 0)
+        return rc;
+    uint32_t m = sp.mode ? (sp.mode & 07777) : 0755;
+    return !isdir && may_access(sp.uid, sp.gid, m, 0, ACC_X, 0)
+               ? 0 : -LERR_ACCES;
+}
+
 /* execve: replace the running image with a bundle program. The new argv/envp
  * are snapshotted into kernel memory first (they may point into the image we
  * are about to overwrite), then the ELF is loaded over the program window, the
@@ -9298,8 +10183,10 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
 {
     char relbuf[RAMFS_NAME];
     resolve_path(path, relbuf, sizeof relbuf);
-    follow_link_key(relbuf, sizeof relbuf);
     const char *rel = relbuf;
+    long esr = may_exec(relbuf, sizeof relbuf);
+    if (esr < 0)
+        return esr;
 
     /* Snapshot argv/envp into kernel memory first: they may point into the image
      * about to be overwritten, and a "#!" script rewrites argv below. The string
@@ -9466,8 +10353,14 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
         argc = k;
 
         resolve_path(interp, relbuf, sizeof relbuf);
-        follow_link_key(relbuf, sizeof relbuf);
         rel = relbuf;
+        long ir = may_exec(relbuf, sizeof relbuf);
+        if (ir < 0) {
+            fid_release(execfid);
+            kfree(shbuf);
+            kfree(sbuf);
+            return ir;
+        }
     }
 
     /* A fresh address space for the new image, replacing the old one. A
@@ -9502,6 +10395,7 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
 
     lproc_cur->sh->vmspace = as;        /* the resume hook now restores this one */
     lproc_cur->sh->vm_borrowed = 0;
+    lproc_cur->sh->dumpable = 1;
 
     /* The exec has committed, so now drop every close-on-exec descriptor. This
      * is what delivers EOF on a subprocess exec-error pipe (the child marks it
@@ -9570,8 +10464,8 @@ linux_phys_init(void)
 {
     if (!phys_ready) {
         phys_init(LINUX_PROG_BASE, VM_USER_HI);
-        linux_tables_init();
         kheap_init();           /* heap now grows past the bootstrap band */
+        linux_tables_init();
         task_add_event_hook(sleep_wake_hook);   /* wake timed sleepers on a tick */
         con_tty_init();         /* console line discipline + input wake hook */
         phys_ready = 1;

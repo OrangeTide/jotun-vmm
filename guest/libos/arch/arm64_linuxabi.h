@@ -26,6 +26,8 @@
 #define SYS_copy_file_range 285
 #define SYS_fchmod          52
 #define SYS_fchmodat        53
+#define SYS_fchownat        54
+#define SYS_fchown          55
 #define SYS_ioctl           29
 #define SYS_statfs          43
 #define SYS_mount           40
@@ -409,7 +411,7 @@ arch_sigframe_build(uint64_t frame, struct trapframe *tf, int sig,
     tf->x[1] = frame + __builtin_offsetof(struct linux_rt_sigframe, info);
     tf->x[2] = frame + __builtin_offsetof(struct linux_rt_sigframe, uc);
     tf->x[30] = frame + __builtin_offsetof(struct linux_rt_sigframe, tramp);
-    tf->pstate = 0x304;             /* EL1t, IRQ and FIQ unmasked: a handler is preemptible too */
+    tf->pstate = 0x300;             /* EL0t, IRQ and FIQ unmasked: a handler is preemptible too */
 }
 
 static inline uint64_t
@@ -421,7 +423,9 @@ arch_sigframe_restore(struct trapframe *tf, const struct linux_ucontext *uc,
         tf->x[i] = sc->regs[i];
     tf->sp = sc->sp;
     tf->pc = sc->pc;
-    tf->pstate = (sc->pstate & ~(uint64_t)0xf) | 0x4;   /* force EL1t (the app's mode) */
+    /* Accept only NZCV from the user frame; force EL0t with IRQ/FIQ unmasked
+     * so a forged signal frame cannot escalate or mask preemption. */
+    tf->pstate = (sc->pstate & 0xf0000000ULL) | 0x300ULL;
     *out_mask = *(const uint64_t *)uc->uc_sigmask;
     return sc->regs[0];
 }

@@ -1134,6 +1134,21 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
         if (!g) {
             fprintf(stderr, "[9p] guest %d: no memory for graft mounts\n", gid);
         } else {
+            uint32_t host_uid = 0, host_gid = 0;
+            if (euser && euser[0] >= '0' && euser[0] <= '9') {
+                char *ep = NULL;
+                unsigned long u = strtoul(euser, &ep, 10);
+                if (ep && (*ep == '\0' || *ep == ':')) {
+                    host_uid = (uint32_t)u;
+                    host_gid = host_uid;
+                    if (*ep == ':' && ep[1] >= '0' && ep[1] <= '9') {
+                        char *ep2 = NULL;
+                        unsigned long g = strtoul(ep + 1, &ep2, 10);
+                        if (ep2 && *ep2 == '\0')
+                            host_gid = (uint32_t)g;
+                    }
+                }
+            }
             for (int mi = 0; mi < gp->manifest.nmount; mi++) {
                 struct manifest_mount *mo = &gp->manifest.mount[mi];
                 void *gctx = NULL;
@@ -1147,6 +1162,8 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
                             gid, mo->is_host ? "host:" : "", mo->bundle);
                     continue;
                 }
+                if (mo->is_host)
+                    p9hostdir_set_owner(gctx, host_uid, host_gid);
                 if (p9graft_add(g, gbe, gctx, mo->name) != 0) {
                     fprintf(stderr, "[9p] guest %d: too many mounts, dropped %s\n",
                             gid, mo->name);

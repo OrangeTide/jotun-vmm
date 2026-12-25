@@ -41,25 +41,28 @@
  * field width differs (set at boot in g_addr). */
 #define D_BLOCK      0x1ULL                 /* block (bits[1:0]=0b01) */
 #define D_TABLE      0x3ULL                 /* table, or L3 page (bits[1:0]=0b11) */
+#define D_AP_USER    (1ULL << 6)            /* AP[1]: EL0 RW (0 = EL1 only) */
 #define D_AF         (1ULL << 10)           /* access flag; 0 would fault */
 #define D_NG         (1ULL << 11)           /* not-global: tagged by ASID */
+#define D_PXN        (1ULL << 53)           /* privileged execute-never */
+#define D_UXN        (1ULL << 54)           /* unprivileged execute-never */
 #define D_SH_INNER   (3ULL << 8)            /* inner shareable */
 #define D_ATTR_NORM  (0ULL << 2)            /* MAIR index 0: Normal WB */
 #define D_ATTR_DEV   (1ULL << 2)            /* MAIR index 1: Device-nGnRE */
 #define D_ATTR_NC    (2ULL << 2)            /* MAIR index 2: Normal non-cacheable */
 
-#define BLOCK_NORMAL (D_BLOCK | D_AF | D_SH_INNER | D_ATTR_NORM)
-#define BLOCK_DEVICE (D_BLOCK | D_AF | D_ATTR_DEV)
+#define BLOCK_NORMAL (D_BLOCK | D_AF | D_SH_INNER | D_ATTR_NORM | D_UXN)
+#define BLOCK_DEVICE (D_BLOCK | D_AF | D_ATTR_DEV | D_PXN | D_UXN)
 /* The physmap is mapped Normal non-cacheable: the kernel's physmap reads of a
  * page table then come from memory, coherent with what the hardware walker sees,
  * rather than from a stale cacheable line. */
-#define BLOCK_PHYS   (D_BLOCK | D_AF | D_SH_INNER | D_ATTR_NC)
-#define PAGE_NORMAL  (D_TABLE | D_AF | D_SH_INNER | D_ATTR_NORM)
-/* A private user page: not-global, so it is tagged with the owning address
- * space's ASID and a stale entry from a previous space cannot be used after a
- * switch. The shared kernel identity, physmap and heap-window pages stay global
- * (no nG), since they map the same in every space. */
-#define PAGE_USER    (PAGE_NORMAL | D_NG)
+#define BLOCK_PHYS   (D_BLOCK | D_AF | D_SH_INNER | D_ATTR_NC | D_PXN | D_UXN)
+#define PAGE_NORMAL  (D_TABLE | D_AF | D_SH_INNER | D_ATTR_NORM | D_UXN)
+/* A private user page: EL0 RWX, EL1 RW (PXN), not-global so it is tagged with
+ * the owning address space's ASID and a stale entry from a previous space
+ * cannot be used after a switch. The shared kernel identity, physmap and
+ * heap-window pages stay EL1-only (no AP_USER, UXN) and global (no nG). */
+#define PAGE_USER    (D_TABLE | D_AF | D_SH_INNER | D_ATTR_NORM | D_NG | D_AP_USER | D_PXN)
 
 /* MAIR: attr0 Normal write-back RW-allocate, attr1 Device-nGnRE, attr2 Normal
  * non-cacheable. Same for both granules. */
@@ -434,9 +437,16 @@ mmu_enable(vmspace_t as)
     /* M: enable the MMU. C and I: enable the data and instruction caches. The
      * caches are not optional on Apple Silicon: it only implements the exclusive
      * monitor behind the atomics for cacheable Normal memory, so with the data
-     * cache off the first heap lock faults. RAM is mapped Normal write-back. */
-    sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
+     * cache off the first heap lock faults. RAM is mapped Normal write-back.
+     * For EL0 processes: allow DC ZVA (DZE), CTR_EL0 (UCT) and cache
+     * maintenance (UCI), keep SPAN set so EL1 can reach user memory, and clear
+     * UMA so EL0 cannot mask interrupts. */
+    sctlr &= ~(1ULL << 9);          /* UMA = 0 */
+    sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12) |
+             (1ULL << 14) | (1ULL << 15) | (1ULL << 23) | (1ULL << 26);
     __asm__ volatile ("msr sctlr_el1, %0; isb" : : "r"(sctlr));
+    /* Allow EL0 reads of the virtual counter (CNTVCT_EL0 / CNTFRQ_EL0) only. */
+    __asm__ volatile ("msr cntkctl_el1, %0; isb" : : "r"(1ULL << 1));
 }
 
 /* Fill a level-3 table's entries for [va_lo, va_hi) with identity Normal pages.

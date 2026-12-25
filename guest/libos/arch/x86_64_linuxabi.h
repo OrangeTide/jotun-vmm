@@ -98,6 +98,8 @@
 #define SYS_readlink        89
 #define SYS_chmod           90
 #define SYS_fchmod          91
+#define SYS_chown           92
+#define SYS_fchown          93
 #define SYS_umask           95
 #define SYS_gettimeofday    96
 #define SYS_getrusage       98
@@ -152,6 +154,7 @@
 #define SYS_symlinkat       266
 #define SYS_readlinkat      267
 #define SYS_fchmodat        268
+#define SYS_fchownat        260
 #define SYS_faccessat       269
 #define SYS_set_robust_list 273
 #define SYS_utimensat       280

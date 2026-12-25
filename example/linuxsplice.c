@@ -35,7 +35,7 @@ main(void)
     }
     close(fd[1]);                       /* writer gone: splice sees EOF after the data */
 
-    int out = open("/sp.out", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int out = open("/tmp/sp.out", O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (out < 0) {
         puts2("open failed\n");
         return 1;

@@ -20,7 +20,7 @@ puts2(const char *s)
 int
 main(void)
 {
-    const char *path = "/sockstat.sock";
+    const char *path = "/tmp/sockstat.sock";
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {

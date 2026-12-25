@@ -27,11 +27,11 @@ main(void)
         puts2("open source failed\n");
         return 1;
     }
-    if (mkdir("built", 0755) != 0) {
+    if (mkdir("/tmp/built", 0755) != 0) {
         puts2("mkdir failed\n");
         return 1;
     }
-    int out = open("built/prog", O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    int out = open("tmp/built/prog", O_CREAT | O_WRONLY | O_TRUNC, 0755);
     if (out < 0) {
         puts2("create dest failed\n");
         return 1;
@@ -56,9 +56,9 @@ main(void)
 
     /* Exec by a relative path, so the cwd resolution and the overlay exec path
      * are both covered. */
-    char *argv[] = { "built/prog", 0 };
+    char *argv[] = { "tmp/built/prog", 0 };
     char *envp[] = { 0 };
-    execve("built/prog", argv, envp);
+    execve("tmp/built/prog", argv, envp);
 
     puts2("execve failed\n");
     return 1;

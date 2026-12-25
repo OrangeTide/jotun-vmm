@@ -134,7 +134,8 @@ main(void)
         int ok = 0;
         if (self) {
             errno = 0;
-            ok = rename(self, "/tmp/fsops/selfx") == -1 && errno == EXDEV;
+            ok = rename(self, "/tmp/fsops/selfx") == -1 &&
+                 errno == (geteuid() ? EACCES : EXDEV);
         }
         check(ok, "rename off read-only source is EXDEV");
     }

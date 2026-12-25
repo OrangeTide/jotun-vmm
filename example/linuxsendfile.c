@@ -24,14 +24,14 @@ main(void)
     const char *msg = "sendfile-payload-9876";
     size_t mlen = strlen(msg);
 
-    int in = open("/sf.in", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int in = open("/tmp/sf.in", O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (in < 0 || write(in, msg, mlen) != (ssize_t)mlen) {
         puts2("in setup failed\n");
         return 1;
     }
     lseek(in, 0, SEEK_SET);
 
-    int out = open("/sf.out", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int out = open("/tmp/sf.out", O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (out < 0) {
         puts2("out open failed\n");
         return 1;
@@ -59,7 +59,7 @@ main(void)
     /* Explicit offset: copy 4 bytes from offset 2; the input position (now at
      * end of file from the loop above) must be left unchanged. */
     off_t off = 2;
-    int out2 = open("/sf.out2", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int out2 = open("/tmp/sf.out2", O_CREAT | O_RDWR | O_TRUNC, 0644);
     ssize_t n2 = sendfile(out2, in, &off, 4);
     if (n2 != 4 || off != 6) {
         puts2("sendfile offset wrong\n");
