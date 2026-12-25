@@ -1,5 +1,6 @@
 /* linuxcowthr.c : stress COW fork concurrently with sibling threads dirtying pages (SMP). */
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,7 @@ writer_thread(void *arg)
         for (long i = 0; i < ps; i += 64)
             page[i] = val;
         val++;
+        sched_yield();
     }
     return NULL;
 }

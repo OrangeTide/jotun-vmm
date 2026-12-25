@@ -78,7 +78,9 @@ typedef uint64_t vmspace_t;                 /* physical address of the PML4 */
 
 /* The active address space (the running process), tracked by vmspace_switch
  * and consulted by the page-fault handler. */
-extern vmspace_t cur_vmspace;
+/* The running process's address space, stored at offset 8 of struct percpu. */
+extern void *arch_get_percpu(void);
+#define cur_vmspace (((vmspace_t *)arch_get_percpu())[1])
 
 /* The range table of as (vmrange.h), which says what pf_handle may back and with
  * what protection. NULL for the kernel's own space. vmspace_clone copies it and

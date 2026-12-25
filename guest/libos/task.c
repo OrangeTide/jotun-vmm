@@ -81,9 +81,10 @@ static int spawn_common(const char *name, task_fn fn, void *proc,
 /* Per-cpu state, reached through arch_get_percpu. self lets a caller that
  * holds a struct percpu * recover the pointer the arch register hands back. */
 struct percpu {
-    void                *lproc;     /* offset 0: read by asm */
-    uint64_t            vmspace;    /* offset 8: cur_vmspace */
-    struct percpu       *self;
+    void                *lproc;     /* offset 0: read by asm (%gs:0) */
+    uint64_t            vmspace;    /* offset 8: cur_vmspace (%gs:8) */
+    uint64_t            scratch;    /* offset 16: x86_64 SYSCALL r15 scratch (%gs:16) */
+    struct percpu       *self;      /* offset 24: arch_get_percpu() (%gs:24) */
     int                 id;
     struct task         *cur;       /* running task on this cpu, or NULL */
     void                *sched_sp;  /* this cpu's scheduler context */
@@ -153,7 +154,15 @@ unlock_irq(unsigned long f)
 static void
 smp_idle(void)
 {
+#ifdef __x86_64__
+    extern void x86_smp_idle_enter(void);
+    extern void x86_smp_idle_exit(void);
+    x86_smp_idle_enter();
+#endif
     *(volatile uint32_t *)JOTUN_IDLE_DOORBELL = 0;
+#ifdef __x86_64__
+    x86_smp_idle_exit();
+#endif
 }
 
 /* Wake every idle cpu so each rechecks the run queue (new work, or shutdown). */

@@ -7,13 +7,32 @@
 #include "uaccess.h"
 
 /* Physical frame allocator: a free list whose link lives in each free frame,
- * reached through phys_to_virt. */
+ * reached through phys_to_virt. Guarded by mm_lock for SMP. */
 static uint64_t free_head;              /* 0 means empty */
 static uint64_t nfree;                  /* frames on the free list */
 static int      physmap_on;             /* phys_to_virt uses the physmap once set */
+static volatile int mm_lock __attribute__((aligned(64)));
 
-/* The address space the page-fault handler maps into (the running process). */
-vmspace_t cur_vmspace;
+extern void x86_tlb_shootdown(void);
+
+static unsigned long
+mm_acquire(void)
+{
+    unsigned long f = arch_irq_save();
+    while (__atomic_exchange_n(&mm_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&mm_lock, __ATOMIC_RELAXED))
+            arch_cpu_relax();
+    return f;
+}
+
+static void
+mm_release(unsigned long f)
+{
+    __atomic_store_n(&mm_lock, 0, __ATOMIC_RELEASE);
+    arch_irq_restore(f);
+}
+
+/* cur_vmspace lives in struct percpu (offset 8, reached via %gs:8). */
 
 /* The demand-grown kernel heap window (see the header). One shared page
  * directory maps it in every address space; kheap_top is the next unmapped
@@ -49,11 +68,15 @@ phys_init(uint64_t lo, uint64_t hi)
 uint64_t
 phys_alloc(void)
 {
+    unsigned long lk = mm_acquire();
     uint64_t f = free_head;
-    if (f == 0)
+    if (f == 0) {
+        mm_release(lk);
         return 0;
+    }
     free_head = *(uint64_t *)phys_to_virt(f);
     nfree--;
+    mm_release(lk);
     memset(phys_to_virt(f), 0, VM_PAGE);
     return f;
 }
@@ -63,9 +86,11 @@ phys_free(uint64_t frame)
 {
     if (frame == 0 || phys_unref(frame))
         return;
+    unsigned long lk = mm_acquire();
     *(uint64_t *)phys_to_virt(frame) = free_head;
     free_head = frame;
     nfree++;
+    mm_release(lk);
 }
 
 /* Table-entry accessors over physmap. Each table is 512 uint64_t. */
@@ -305,6 +330,7 @@ vmspace_protect(vmspace_t as, uint64_t lo, uint64_t hi, int prot)
         *e = f | fl;
         __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
     }
+    x86_tlb_shootdown();
 }
 
 int
@@ -326,7 +352,8 @@ vmspace_cow(vmspace_t as, uint64_t va, int prot)
     arch_user_copy_page(phys_to_virt(nf), va, phys_to_virt(old));
     *e = nf | user_flags(prot);
     __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
-    phys_unref(old);
+    x86_tlb_shootdown();
+    phys_free(old);                     /* drops our reference; the last one frees */
     return 1;
 }
 
@@ -476,10 +503,12 @@ vmspace_unmap(vmspace_t as, uint64_t vaddr)
     uint64_t *e = walk_user(as, vaddr, 0);
     if (!e || !(*e & VM_HELD))
         return 0;
-    phys_free(pte_frame(*e));
+    uint64_t victim = pte_frame(*e);
     *e = 0;
     if (as == cur_vmspace)
         __asm__ volatile ("invlpg (%0)" : : "r"(vaddr) : "memory");
+    x86_tlb_shootdown();
+    phys_free(victim);
     return 1;
 }
 
@@ -600,6 +629,9 @@ vmspace_clone(vmspace_t src)
         vmspace_set_ranges(c.dst, nt);
         c.failed = !nt;
     }
+    /* Flush before unlocking: a sibling thread still holding a writable entry
+     * could otherwise write the shared frame while another breaks COW on it. */
+    x86_tlb_shootdown();
     if (t)
         vr_unlock(t);
     if (c.failed) {

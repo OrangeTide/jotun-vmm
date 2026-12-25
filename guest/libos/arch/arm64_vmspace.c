@@ -527,7 +527,7 @@ vmspace_cow(vmspace_t as, uint64_t va, int prot)
     }
     __asm__ volatile ("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
                       : : "r"(va >> 12) : "memory");
-    phys_unref(old);
+    phys_free(old);                     /* drops our reference; the last one frees */
     return 1;
 }
 
@@ -1211,13 +1211,15 @@ vmspace_clone(vmspace_t src)
         vmspace_set_ranges(c.dst, nt);
         c.failed = !nt;
     }
+    /* Flush before unlocking: a sibling thread still holding a writable entry
+     * could otherwise write the shared frame while another breaks COW on it. */
+    __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
     if (t)
         vr_unlock(t);
     if (c.failed) {
         vmspace_destroy(c.dst);
         return 0;
     }
-    __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
     return c.dst;
 }
 

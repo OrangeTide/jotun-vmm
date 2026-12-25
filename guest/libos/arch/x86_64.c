@@ -1,8 +1,12 @@
 /* x86_64.c : arch console and halt for the 64-bit x86 guest.
  *
  * The host runs this guest in long mode and emulates a 16550 UART on COM1, so
- * the console is port I/O. Halt is HLT, which the host sees as a HLT exit. */
+ * the console is port I/O. Halt is a store to the poweroff doorbell, which the
+ * host sees as an MMIO exit that stops this vcpu's run loop. A bare HLT never
+ * reaches the host under the in-kernel APIC: the host's periodic event
+ * interrupt wakes the halted vcpu inside KVM and it re-halts, forever. */
 #include "arch.h"
+#include "jotun_abi.h"
 #include "print.h"
 #include "string.h"
 
@@ -45,6 +49,10 @@ con_raw_getc(void)
 void
 arch_halt(void)
 {
+    /* Signal this vcpu's exit, as arm64's arch_halt does: every cpu must
+     * store, because the host stops a vcpu thread only on its own doorbell
+     * store (or a HLT exit the in-kernel APIC never produces). */
+    *(volatile unsigned int *)JOTUN_POWEROFF = 1;
     for (;;)
         __asm__ volatile ("hlt");
 }
@@ -367,6 +375,8 @@ arch_traps_init(unsigned long id)
     idt_set(8, exc_stub_table[8], IST_DF);
 
     idt_set(0x20, isr_event, 0);    /* JOTUN_EVENT_VECTOR */
+    extern void isr_tlb(void);
+    idt_set(0x21, isr_tlb, 0);      /* x86-64 TLB shootdown IPI */
     struct desc_ptr ip = { sizeof idt - 1, (uint64_t)(uintptr_t)idt };
     __asm__ volatile ("lidt %0" : : "m"(ip));
 }
@@ -554,7 +564,8 @@ arch_irq_restore(unsigned long flags)
     __asm__ volatile ("push %0; popfq" : : "r"(flags) : "memory", "cc");
 }
 
-#define MSR_GS_BASE 0xc0000101u
+#define MSR_GS_BASE        0xc0000101u
+#define MSR_KERNEL_GS_BASE 0xc0000102u
 
 void
 arch_set_percpu(void *p)
@@ -563,19 +574,103 @@ arch_set_percpu(void *p)
     __asm__ volatile ("wrmsr"
                       : : "c"(MSR_GS_BASE), "a"((uint32_t)v),
                           "d"((uint32_t)(v >> 32)));
+    __asm__ volatile ("wrmsr"
+                      : : "c"(MSR_KERNEL_GS_BASE), "a"(0u), "d"(0u));
 }
 
 void *
 arch_get_percpu(void)
 {
-    uint32_t lo, hi;
-    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(MSR_GS_BASE));
-    return (void *)(uintptr_t)(((uint64_t)hi << 32) | lo);
+    void *p;
+    __asm__ volatile ("movq %%gs:24, %0" : "=r"(p));
+    return p;
+}
+
+extern uint8_t apic_enabled;
+static volatile uint32_t tlb_pending_mask;
+static volatile uint32_t tlb_online_mask;
+static volatile int      tlb_lock;
+
+void
+x86_tlb_isr_handler(void)
+{
+    uint64_t cr3;
+    int me = ((int *)arch_get_percpu())[8];
+    /* Read the request before flushing. The poll may already have answered the
+     * one this IPI was sent for, and a newer request that arrives after the flush
+     * must not be acknowledged by it. */
+    uint32_t mine = __atomic_load_n(&tlb_pending_mask, __ATOMIC_ACQUIRE) & (1u << me);
+    __asm__ volatile ("mov %%cr3, %0; mov %0, %%cr3" : "=&r"(cr3) :: "memory");
+    if (mine)
+        __atomic_fetch_and(&tlb_pending_mask, ~mine, __ATOMIC_RELEASE);
+}
+
+static void
+x86_tlb_poll(void)
+{
+    uint32_t m = __atomic_load_n(&tlb_pending_mask, __ATOMIC_ACQUIRE);
+    if (!m)
+        return;
+    int me = ((int *)arch_get_percpu())[8];
+    if (m & (1u << me))
+        x86_tlb_isr_handler();
+}
+
+void
+x86_tlb_shootdown(void)
+{
+    if (!apic_enabled)
+        return;
+    int me = ((int *)arch_get_percpu())[8];
+    uint32_t targets = __atomic_load_n(&tlb_online_mask, __ATOMIC_ACQUIRE) & ~(1u << me);
+    if (!targets)
+        return;
+    unsigned long f = arch_irq_save();
+    while (__atomic_exchange_n(&tlb_lock, 1, __ATOMIC_ACQUIRE))
+        x86_tlb_poll();
+    __atomic_store_n(&tlb_pending_mask, targets, __ATOMIC_RELEASE);
+    /* x2APIC ICR (MSR 0x830): shorthand = all-excluding-self (3 << 18), vector 0x21 */
+    wrmsr(0x830u, (3ULL << 18) | 0x21ULL);
+    while (__atomic_load_n(&tlb_pending_mask, __ATOMIC_ACQUIRE)) {
+        /* A target that parks in the host idle doorbell can never ack: it
+         * clears its online bit on the way in and flushes its TLB (CR3
+         * reload) on the way out, before rejoining later shootdowns. Drop
+         * offline CPUs from the pending set instead of waiting for them.
+         * The PTE change preceded this call, and the flush on idle exit is
+         * after the wake, so a dropped CPU cannot reuse a stale entry. */
+        uint32_t on = __atomic_load_n(&tlb_online_mask, __ATOMIC_ACQUIRE);
+        __atomic_fetch_and(&tlb_pending_mask, on, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&tlb_pending_mask, __ATOMIC_ACQUIRE))
+            break;
+        x86_tlb_poll();
+        __asm__ volatile ("pause" ::: "memory");
+    }
+    __atomic_store_n(&tlb_lock, 0, __ATOMIC_RELEASE);
+    arch_irq_restore(f);
+}
+
+void
+x86_smp_idle_enter(void)
+{
+    int me = ((int *)arch_get_percpu())[8];
+    __atomic_fetch_and(&tlb_online_mask, ~(1u << me), __ATOMIC_RELEASE);
+    /* Clear any shootdown already in flight for us; we flush CR3 on exit. */
+    __atomic_fetch_and(&tlb_pending_mask, ~(1u << me), __ATOMIC_RELEASE);
+}
+
+void
+x86_smp_idle_exit(void)
+{
+    uint64_t cr3;
+    __asm__ volatile ("mov %%cr3, %0; mov %0, %%cr3" : "=&r"(cr3) :: "memory");
+    int me = ((int *)arch_get_percpu())[8];
+    __atomic_fetch_or(&tlb_online_mask, 1u << me, __ATOMIC_RELEASE);
 }
 
 void
 arch_cpu_relax(void)
 {
+    x86_tlb_poll();
     __asm__ volatile ("pause" ::: "memory");
 }
 
@@ -622,6 +717,8 @@ arch_apic_init(void)
     wrmsr(MSR_APIC_BASE, rdmsr(MSR_APIC_BASE) | (1u << 10) | (1u << 11));
     wrmsr(MSR_X2APIC_SVR, 0x1FF);       /* software enable, spurious vector 0xFF */
     apic_enabled = 1;
+    int me = ((int *)arch_get_percpu())[8];
+    __atomic_fetch_or(&tlb_online_mask, 1u << me, __ATOMIC_RELEASE);
 }
 
 /* Point this cpu's TSS.rsp0 at a thread's kernel stack, so an interrupt taken

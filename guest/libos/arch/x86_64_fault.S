@@ -97,6 +97,10 @@ exc_stub_\vec:
  * terminates just that process; a fault in ring 0 (the kernel itself, or a
  * double fault) is reported and halts. */
 exc_common:
+    testb $3, 24(%rsp)        /* saved CS RPL: swapgs only if from CPL 3 */
+    jz 8f
+    swapgs
+8:
     push %rax
     push %rbx
     push %rcx
@@ -141,7 +145,7 @@ exc_common:
  * overwrites it). Copy the whole register set into lproc_cur->tf first; the
  * trapframe is the first member of struct lproc, so lproc_cur is its address. */
 kill_user_fault:
-    movq lproc_cur(%rip), %rbx /* rbx = &tf; rax is the copy scratch */
+    movq %gs:0, %rbx           /* rbx = lproc_cur = &tf; rax is the copy scratch */
     movq 112(%rsp), %rax
     movq %rax, TF_RAX(%rbx)
     movq 104(%rsp), %rax
@@ -215,6 +219,10 @@ kill_user_fault:
     .global pf_isr
 pf_isr:
     pushq $14                  /* vec, below the CPU's error code */
+    testb $3, 24(%rsp)         /* saved CS RPL: swapgs only if from CPL 3 */
+    jz 8f
+    swapgs
+8:
     push %rax
     push %rbx
     push %rcx
@@ -259,6 +267,10 @@ pf_isr:
     pop %rbx
     pop %rax
     add $16, %rsp              /* discard vec and the error code */
+    testb $3, 8(%rsp)          /* returning to CPL 3? restore user GS_BASE */
+    jz 7f
+    swapgs
+7:
     iretq
 
     /* Not demand-paged: a fault in CPL 3 terminates the process, one in ring 0

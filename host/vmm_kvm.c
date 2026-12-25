@@ -172,8 +172,17 @@ vmm_vcpu_t* vmm_vcpu_create(vmm_vm_t* vm) {
             cpuid->nent = 128;
             if (ioctl(vcpu->kvm_fd, KVM_GET_SUPPORTED_CPUID, cpuid) < 0)
                 fprintf(stderr, "kvm: KVM_GET_SUPPORTED_CPUID failed\n");
-            else if (ioctl(vcpu->vcpu_fd, KVM_SET_CPUID2, cpuid) < 0)
-                fprintf(stderr, "kvm: KVM_SET_CPUID2 failed\n");
+            else {
+                for (uint32_t i = 0; i < cpuid->nent; i++) {
+                    struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+                    if (e->function == 1)
+                        e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)vcpu_id << 24);
+                    else if (e->function == 0xb || e->function == 0x1f)
+                        e->edx = (uint32_t)vcpu_id;
+                }
+                if (ioctl(vcpu->vcpu_fd, KVM_SET_CPUID2, cpuid) < 0)
+                    fprintf(stderr, "kvm: KVM_SET_CPUID2 failed\n");
+            }
             free(cpuid);
         }
     }
@@ -248,6 +257,13 @@ vmm_vcpu_t* vmm_vcpu_create(vmm_vm_t* vm) {
         free(vcpu);
         return NULL;
     }
+#if defined(__x86_64__)
+    if (vcpu_id > 0) {
+        struct kvm_mp_state mp = { .mp_state = KVM_MP_STATE_RUNNABLE };
+        if (ioctl(vcpu->vcpu_fd, KVM_SET_MP_STATE, &mp) < 0)
+            fprintf(stderr, "kvm: KVM_SET_MP_STATE failed on vcpu %d\n", vcpu_id);
+    }
+#endif
     return vcpu;
 }
 
@@ -468,6 +484,8 @@ void vmm_vcpu_run(vmm_vcpu_t* vcpu, vmm_exit_info_t* exit_info) {
             exit_info->reason = VMM_EXIT_REASON_INTR;
             return;
         }
+        fprintf(stderr, "[kvm] KVM_RUN ioctl failed errno=%d (%s)\n",
+                errno, strerror(errno));
         exit_info->reason = VMM_EXIT_REASON_ERROR;
         return;
     }
@@ -527,6 +545,10 @@ void vmm_vcpu_run(vmm_vcpu_t* vcpu, vmm_exit_info_t* exit_info) {
             exit_info->reason = VMM_EXIT_REASON_INTR;
             break;
         default:
+            fprintf(stderr, "[kvm] unhandled exit reason %u", run->exit_reason);
+            if (run->exit_reason == KVM_EXIT_INTERNAL_ERROR)
+                fprintf(stderr, " (suberror %u)", run->internal.suberror);
+            fputc('\n', stderr);
             exit_info->reason = VMM_EXIT_REASON_ERROR;
             break;
     }

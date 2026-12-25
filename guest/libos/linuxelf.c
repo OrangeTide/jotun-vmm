@@ -893,13 +893,9 @@ static struct lshared *shareds;         /* [LINUX_NPROC], heap, see linux_tables
 static struct lproc *procs;             /* [LINUX_NPROC] */
 
 /* The running thread. Set by the resume hook before the scheduler runs a thread
- * task, and read by the assembly as lproc_cur. All the do_* syscall helpers
- * reach their file table and arena through it. */
-#ifdef __aarch64__
+ * task, and read by the assembly at offset 0 of struct percpu. All the do_*
+ * syscall helpers reach their file table and arena through it. */
 #define lproc_cur (*(struct lproc **)arch_get_percpu())
-#else
-struct lproc *lproc_cur;
-#endif
 static vmspace_t kernel_as;
 static void to_kernel_as(void) { if (kernel_as) vmspace_switch(kernel_as); }
 
@@ -1003,8 +999,15 @@ static volatile int giant_held;
 static void
 giant_lock(void)
 {
-    while (__atomic_exchange_n(&giant_held, 1, __ATOMIC_ACQUIRE))
+    while (__atomic_exchange_n(&giant_held, 1, __ATOMIC_ACQUIRE)) {
+        /* Poll incoming TLB shootdowns before yielding: the holder may be
+         * in x86_tlb_shootdown() waiting for this cpu's ack, and with
+         * interrupts off here the IPI cannot be delivered — only the poll
+         * in arch_cpu_relax() clears it. Yielding without polling deadlocks
+         * (holder waits for ack, waiter never polls) on SMP. */
+        arch_cpu_relax();
         task_yield();           /* contended: let the holder run, then retry */
+    }
 }
 
 static void
@@ -1327,6 +1330,18 @@ image_top(const struct elf_info *exe, const struct elf_info *interp)
     return top;
 }
 
+/* Drop the page at va. Faults on other cpus do not take the giant lock, so the
+ * table's lock is what keeps one from replacing the frame (COW) underneath. */
+static void
+unmap_page(uint64_t va)
+{
+    struct vranges *t = ranges;
+
+    vr_lock(t);
+    vmspace_unmap(cur_vmspace, va);
+    vr_unlock(t);
+}
+
 /* Map [lo, hi) empty, replacing what was there: pages fault in zeroed. */
 static int
 map_user(uint64_t lo, uint64_t hi, int prot, int tag)
@@ -1338,7 +1353,7 @@ map_user(uint64_t lo, uint64_t hi, int prot, int tag)
     /* The old pages may be filled again before they are all dropped, by a thread
      * using memory that is being replaced under it. It gets either content. */
     for (uint64_t p = lo; !fresh && p < hi; p += PAGE_SIZE)
-        vmspace_unmap(cur_vmspace, p);
+        unmap_page(p);
     return 0;
 }
 
@@ -1351,7 +1366,7 @@ unmap_user(uint64_t lo, uint64_t hi)
     if (vr_clear(ranges, lo, hi) != 0)
         return -1;
     for (uint64_t p = lo; p < hi; p += PAGE_SIZE)
-        vmspace_unmap(cur_vmspace, p);
+        unmap_page(p);
     return 0;
 }
 
@@ -1361,7 +1376,10 @@ protect_user(uint64_t lo, uint64_t hi, int prot)
 {
     if (vr_protect(ranges, lo, hi, prot) != 0)
         return -1;
+    struct vranges *t = ranges;
+    vr_lock(t);                         /* see unmap_page */
     vmspace_protect(cur_vmspace, lo, hi, prot);
+    vr_unlock(t);
     return 0;
 }
 
@@ -10582,7 +10600,7 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
             for (uint64_t va = addr; va < hi; va += PAGE_SIZE) {
                 if (vr_prot(ranges, va) >= 0 &&
                     vr_tag_at(ranges, va) != VR_SHARED)
-                    vmspace_unmap(cur_vmspace, va);
+                    unmap_page(va);
             }
         }
         return 0;

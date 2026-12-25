@@ -20,6 +20,10 @@
     .text
     .global isr_event
 isr_event:
+    testb $3, 8(%rsp)          /* saved CS RPL: swapgs only if from CPL 3 */
+    jz 8f
+    swapgs
+8:
     push %rax
     push %rcx
     push %rdx
@@ -67,6 +71,18 @@ isr_event:
     je 9f
     clac                       /* user mode may have set AC */
 9:  cld
+    /* Acknowledge the interrupt before the handler, which may switch tasks: this
+     * task can resume on another cpu, and an EOI sent from there would leave this
+     * cpu's APIC holding the vector in service and refusing the TLB-shootdown IPI,
+     * which shares its priority class. Interrupts stay masked until the iretq.
+     * Skipped when no APIC was enabled (then nothing uses this vector). */
+    cmpb $0, apic_enabled(%rip)
+    je 5f
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x80b, %ecx
+    wrmsr
+5:
     movq 128(%rbp), %rdi       /* saved CS (15 GP regs then rip sit above rbp) */
     andl $3, %edi              /* arg: the interrupted privilege level */
     call irq_event
@@ -81,17 +97,6 @@ isr_event:
 4:
     mov %rbp, %rsp             /* drop the save area back to the GP frame */
 
-    /* Signal end-of-interrupt to the local APIC (x2APIC EOI MSR) so it will
-     * deliver the next one. Done before the GP registers are popped, since this
-     * clobbers rax/rcx/rdx, which the pops then restore to the interrupted
-     * values. Skipped when no APIC was enabled (then nothing uses this vector). */
-    cmpb $0, apic_enabled(%rip)
-    je 5f
-    xor %eax, %eax
-    xor %edx, %edx
-    mov $0x80b, %ecx
-    wrmsr
-5:
     pop %r15
     pop %r14
     pop %r13
@@ -107,6 +112,48 @@ isr_event:
     pop %rdx
     pop %rcx
     pop %rax
+    testb $3, 8(%rsp)          /* returning to CPL 3? restore user GS_BASE */
+    jz 6f
+    swapgs
+6:
+    iretq
+
+    .global isr_tlb
+isr_tlb:
+    testb $3, 8(%rsp)
+    jz 1f
+    swapgs
+1:
+    push %rax
+    push %rcx
+    push %rdx
+    push %rdi
+    push %rsi
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    call x86_tlb_isr_handler
+    cmpb $0, apic_enabled(%rip)
+    je 2f
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x80b, %ecx
+    wrmsr
+2:
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rsi
+    pop %rdi
+    pop %rdx
+    pop %rcx
+    pop %rax
+    testb $3, 8(%rsp)
+    jz 3f
+    swapgs
+3:
     iretq
 
     .section .note.GNU-stack, "", @progbits

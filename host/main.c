@@ -1266,9 +1266,8 @@ main(int argc, char **argv)
             nvcpus = MAX_VCPUS;
     }
 
-#if !(defined(__APPLE__) && defined(__aarch64__))
-    /* libOS SMP is currently only implemented on arm64/macOS (HVF). On other
-     * platforms, refuse multiple vCPUs unless a non-libOS guest was named. */
+#if !((defined(__APPLE__) && defined(__aarch64__)) || (defined(__linux__) && defined(__x86_64__)))
+    /* libOS SMP is currently implemented on arm64/macOS (HVF) and x86-64/Linux (KVM). */
     if (nvcpus > 1) {
         const char *base = kernel ? strrchr(kernel, '/') : NULL;
         base = base ? base + 1 : kernel;

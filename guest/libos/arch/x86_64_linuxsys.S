@@ -62,10 +62,11 @@
     .global linux_syscall_entry
 linux_syscall_entry:
     /* rcx = user rip, r11 = user rflags, user rsp still live, rax = call number,
-     * args in rdi, rsi, rdx, r10, r8, r9. Free r15 as a scratch (saved to a
-     * global slot) so we can reach the trapframe through lproc_cur. */
-    movq %r15, le_scratch(%rip)
-    movq lproc_cur(%rip), %r15
+     * args in rdi, rsi, rdx, r10, r8, r9. Swap to kernel GS_BASE (struct percpu)
+     * and use %gs:16 as per-CPU r15 scratch, %gs:0 as lproc_cur. */
+    swapgs
+    movq %r15, %gs:16
+    movq %gs:0, %r15
 
     movq %rax, TF_RAX(%r15)
     movq %rbx, TF_RBX(%r15)
@@ -81,7 +82,7 @@ linux_syscall_entry:
     movq %r12, TF_R12(%r15)
     movq %r13, TF_R13(%r15)
     movq %r14, TF_R14(%r15)
-    movq le_scratch(%rip), %rax     /* the original r15 */
+    movq %gs:16, %rax               /* the original r15 */
     movq %rax, TF_R15(%r15)
     movq %rsp, TF_RSP(%r15)         /* user rsp */
 
@@ -99,7 +100,7 @@ linux_syscall_entry:
 
     /* A blocking syscall may have switched tasks and back, so reload lproc_cur.
      * Store the return value, then restore the frame and resume the user. */
-    movq lproc_cur(%rip), %r15
+    movq %gs:0, %r15
     movq %rax, TF_RAX(%r15)
     jmp restore_tf
 
@@ -144,6 +145,7 @@ restore_tf:
     movq TF_R11(%r15), %r11         /* user r11 */
     movq TF_RDI(%r15), %rdi
     movq TF_R15(%r15), %r15         /* last: drops the trapframe pointer */
+    swapgs
     iretq
 
 /****************************************************************
@@ -165,6 +167,7 @@ linux_jump:
     pushq $0x202                    /* rflags: IF on */
     pushq $USER_CS
     pushq %rdi                      /* entry */
+    swapgs
     iretq
 
     .global linux_resume
@@ -173,12 +176,5 @@ linux_resume:
     cli
     movq %rdi, %r15
     jmp restore_tf
-
-/****************************************************************
- * Scratch slot for the entry path.
- ****************************************************************/
-    .data
-    .align 8
-le_scratch:    .quad 0
 
     .section .note.GNU-stack, "", @progbits

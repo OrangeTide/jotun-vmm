@@ -12,6 +12,8 @@
  * guest's sockets and inter-guest links; 9P (p9.c) serves its filesystem. */
 #include "arch.h"
 #include "boot.h"
+#include "string.h"             /* before linux_arch.h: its inline helpers use memset */
+#include "linux_arch.h"         /* linux_trap_init (per-cpu trap arming) */
 #include "linuxelf.h"
 #include "mem.h"
 #include "net.h"
@@ -119,6 +121,11 @@ kmain(unsigned long id)
         }
     }
     arch_apic_init();           /* enable the local APIC for the event vector */
+    linux_trap_init();          /* arm the Linux syscall trap on THIS cpu: on
+                                   x86-64 EFER.SCE/STAR/LSTAR/SFMASK are per-cpu
+                                   MSRs, so an AP that never arms them takes a
+                                   #UD on the first user SYSCALL it runs. */
+
 
     if (id == 0) {
         if (boot_debug())
@@ -159,11 +166,10 @@ kmain(unsigned long id)
             task_dump();
         }
         con_puts("libos halting\n");
-        /* Stop the VMM. A plain HLT would be serviced by the in-kernel APIC and
-         * never reach the host (the timer keeps waking it), so signal shutdown
-         * explicitly. */
-        *(volatile uint32_t *)JOTUN_POWEROFF = 0;
     }
+    /* Every cpu signals its own exit from arch_halt (a POWEROFF doorbell
+     * store): the host stops each vcpu thread only on that store, and a
+     * plain HLT would never reach it under the x86 in-kernel APIC. */
     arch_halt();
     for (;;)
         ;
