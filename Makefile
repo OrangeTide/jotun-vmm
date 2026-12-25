@@ -291,7 +291,7 @@ BUNDLE_DEPS = $(foreach a,$(BUNDLE_ARCHS),$(call img_kernel,$(a)))
 # binaries added through EXTRA_BUNDLE_FILES (see linux-example and linux-smoke).
 bundle: castool jbundle $(BUNDLE_DEPS)
 	rm -rf $(BUNDLE_DEPOT) bundle-staging
-	@args=""; \
+	@umask 022; args=""; \
 	for a in $(BUNDLE_ARCHS); do \
 	    d=bundle-staging/$$a; \
 	    mkdir -p $$d/boot; \
@@ -330,7 +330,7 @@ LINUX_EXAMPLE_PROGS := $(patsubst build/%,%,$(LINUX_EXAMPLE_BINS))
 ## prebuilt EXAMPLE_BIN_DIR need not carry it. Run it explicitly with linux-example,
 ## which bundles the full LINUX_EXAMPLE_BINS set. SMOKE_PROGS is the run loop; it
 ## runs each program with no arguments.
-SMOKE_PROGS := $(filter-out linuxchurn,$(LINUX_EXAMPLE_PROGS))
+SMOKE_PROGS := $(filter-out linuxchurn linuxhighmem,$(LINUX_EXAMPLE_PROGS))
 SMOKE_BINS  := $(patsubst %,build/%,$(SMOKE_PROGS))
 EXAMPLE_CC_x86_64  ?= musl-gcc
 EXAMPLE_CC_aarch64 ?= aarch64-linux-musl-gcc
@@ -358,6 +358,10 @@ build/linux%: example/linux%.c | build
 	        { echo "need a static musl compiler on PATH (EXAMPLE_CC=, default $(EXAMPLE_CC)), or set EXAMPLE_BIN_DIR="; exit 1; }; \
 	    $(EXAMPLE_CC) -static -no-pie -O2 -o "$@" "$<"; \
 	fi
+	@# World-executable regardless of the build umask: a test that drops to a
+	@# non-root uid and re-execs itself (linuxprocsec) needs others-exec on the
+	@# bundled binary, which jbundle stores owned by root.
+	@chmod 0755 "$@"
 
 ## Build every test program.
 linux-progs: $(LINUX_EXAMPLE_BINS)
@@ -441,18 +445,25 @@ linux-tmp-mount: $(TARGET) libos.elf build/linuxtmp
 ## regression check.
 linux-smoke: $(TARGET) libos.elf $(SMOKE_BINS)
 	$(MAKE) bundle BUNDLE_ARCHS=$(GUEST_ARCH) EXTRA_BUNDLE_FILES="$(SMOKE_BINS)"
-	@fail=0; \
+	@fail=0; mf=build/smoke.manifest; \
 	for p in $(SMOKE_PROGS); do \
-	    out=`$(EXAMPLE_ENV) JOTUN_BUNDLE=$(BUNDLE_DEPOT) JOTUN_REF=root \
-	        $(if $(TIMEOUT),$(TIMEOUT) $(EXAMPLE_SECS)) \
-	        ./$(TARGET) libos.elf bin $$p 2>&1`; \
-	    if echo "$$out" | grep -q 'libos halting' && \
-	       ! echo "$$out" | grep -Eq 'unhandled|EL1 fault|panic'; then \
-	        echo "  ok    $$p"; \
+	    printf 'bundle %s\nref root\nsubtree /\ninit bin /%s\ncmdline debug\n' \
+	        "$(BUNDLE_DEPOT)" "$$p" > $$mf; \
+	    out=`$(EXAMPLE_ENV) $(if $(TIMEOUT),$(TIMEOUT) $(EXAMPLE_SECS)) \
+	        ./$(TARGET) -m $$mf libos.elf 2>&1`; rc=$$?; \
+	    pass=1; \
+	    [ $$rc -eq 0 ] || pass=0; \
+	    echo "$$out" | grep -q 'libos halting' || pass=0; \
+	    echo "$$out" | grep -Eq 'not found in bundle|open failed|unhandled|EL1 fault|panic' && pass=0; \
+	    if [ $$p = linuxstackov ]; then \
+	        echo "$$out" | grep -q 'pid 1 killed by signal 11' || pass=0; \
+	        echo "$$out" | grep -q 'SURVIVED' && pass=0; \
 	    else \
-	        echo "  FAIL  $$p"; fail=1; \
+	        echo "$$out" | grep -q '\[bin\] pid 1 exited, status=0' || pass=0; \
 	    fi; \
-	done; \
+	    if [ $$pass -eq 1 ]; then echo "  ok    $$p"; \
+	    else echo "  FAIL  $$p (jotun rc=$$rc)"; echo "$$out" | tail -20; fail=1; fi; \
+	done; rm -f $$mf; \
 	if [ $$fail -eq 0 ]; then echo "linux-smoke: all $(words $(SMOKE_PROGS)) passed"; \
 	else echo "linux-smoke: FAILURES above"; exit 1; fi
 
@@ -476,6 +487,18 @@ linux-run: $(TARGET) libos.elf | build
 ## programs. See tools/qemu-nested.sh.
 linux-nested:
 	./tools/qemu-nested.sh
+
+## Run the high-memory test, which needs a guest larger than 4 GiB and so is
+## not in the default smoke suite. Boots linuxhighmem in a 6 GiB guest.
+linux-highmem: $(TARGET) libos.elf build/linuxhighmem
+	$(MAKE) bundle BUNDLE_ARCHS=$(GUEST_ARCH) EXTRA_BUNDLE_FILES="build/linuxhighmem"
+	@mf=build/highmem.manifest; \
+	printf 'bundle %s\nref root\nsubtree /\ninit bin /linuxhighmem\ncmdline debug\nmemory 6G\n' \
+	    "$(BUNDLE_DEPOT)" > $$mf; \
+	out=`$(EXAMPLE_ENV) ./$(TARGET) -m $$mf libos.elf 2>&1`; rc=$$?; rm -f $$mf; \
+	echo "$$out" | grep -q '\[bin\] pid 1 exited, status=0' && [ $$rc -eq 0 ] \
+	    && echo "linux-highmem: ok" \
+	    || { echo "linux-highmem: FAILED (rc=$$rc)"; echo "$$out" | tail -20; exit 1; }
 
 ## Demo: build a Linux kernel from source inside the guest. This is a
 ## demonstration of the in-guest toolchain over a real project, not part of the
@@ -574,4 +597,4 @@ clean:
 	rm -f $(TARGET) libos.elf castool jbundle joci
 	rm -rf $(BUNDLE_DEPOT) image-depot bundle-staging build
 
-.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-smoke linux-tmp-mount linux-cmdline linux-run linux-nested linux-kernel-demo
+.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-smoke linux-tmp-mount linux-cmdline linux-run linux-nested linux-highmem linux-kernel-demo
