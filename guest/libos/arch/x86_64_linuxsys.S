@@ -151,6 +151,7 @@ linux_jump:
      * IF) so the preemption timer can interrupt a user compute loop; the kernel
      * stays non-preemptible because SYSCALL masks IF via SFMASK. */
     cli
+    call arch_fpstate_zero_current   /* a fresh image starts with clean FP state */
     xorq %rdx, %rdx
     xorq %rbp, %rbp
     pushq $USER_SS

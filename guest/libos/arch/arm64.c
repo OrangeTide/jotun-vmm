@@ -49,21 +49,36 @@ arch_halt(void)
         ;
 }
 
-/* ctx_switch saves twenty 8-byte slots: x19-x28, x29 (fp), x30 (lr), then the
- * eight callee-saved vector registers d8-d15. The restore loads them and rets
- * to x30, so put entry in the x30 slot (the twelfth word) and zero the rest,
- * including the vector slots. The frame is a multiple of 16 bytes, so sp stays
- * aligned. */
+/* ctx_switch saves a 624-byte frame: x19-x28, x29 (fp), x30 (lr) in the first
+ * twelve words, then q0-q31 and FPSR/FPCR. The restore loads them and rets to
+ * x30, so put entry in the x30 slot (the twelfth word), zero the rest, and
+ * copy the caller's FP state (if any) into the vector slots. The frame is a
+ * multiple of 16 bytes, so sp stays aligned. Must stay in step with
+ * arm64_ctx.S. */
+void *
+stack_init_fp(void *stack, size_t size, void (*entry)(void),
+              const void *fpstate)
+{
+    uintptr_t top = ((uintptr_t)stack + size) & ~(uintptr_t)15;
+    uint64_t *sp = (uint64_t *)top - 78;    /* 624 bytes */
+
+    for (int i = 0; i < 78; i++)
+        sp[i] = 0;
+    sp[11] = (uint64_t)(uintptr_t)entry;    /* x30: ret lands here */
+    if (fpstate) {
+        uint64_t *fp = (uint64_t *)((uint8_t *)sp + 96);
+        const uint64_t *src = (const uint64_t *)fpstate;
+
+        for (int i = 0; i < ARCH_FPSTATE_SIZE / 8; i++)
+            fp[i] = src[i];
+    }
+    return sp;
+}
+
 void *
 stack_init(void *stack, size_t size, void (*entry)(void))
 {
-    uintptr_t top = ((uintptr_t)stack + size) & ~(uintptr_t)15;
-    uint64_t *sp = (uint64_t *)top - 20;
-
-    for (int i = 0; i < 20; i++)
-        sp[i] = 0;
-    sp[11] = (uint64_t)(uintptr_t)entry;    /* x30: ret lands here */
-    return sp;
+    return stack_init_fp(stack, size, entry, NULL);
 }
 
 /* The exception vector table (arch/arm64_linuxsys.S). Installing it lets the

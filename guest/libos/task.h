@@ -49,6 +49,13 @@ int task_spawn(const char *name, task_fn fn);
  * process. Used by the Linux-compat guest for fork. */
 int task_spawn_proc(const char *name, task_fn fn, void *proc);
 
+/* Like task_spawn_proc, but the new task's first FP/vector state is a copy of
+ * fpstate (ARCH_FPSTATE_SIZE bytes, from arch_fpstate_save) instead of zero.
+ * The copy lands in the task's initial context before it is queued, so it is
+ * race-free on SMP. Fork and thread clone pass the parent's live state. */
+int task_spawn_proc_fp(const char *name, task_fn fn, void *proc,
+                       const void *fpstate);
+
 /* Attach proc to the current task (see task_spawn_proc). Lets a task that
  * started as an ordinary task become a process the resume hook recognises. */
 void task_set_proc(void *proc);

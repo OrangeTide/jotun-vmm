@@ -75,7 +75,8 @@ struct task {
 static void (*resume_hook)(void *proc);
 static void (*idle_hook)(void);
 void task_set_idle_hook(void (*fn)(void)) { idle_hook = fn; }
-static int spawn_common(const char *name, task_fn fn, void *proc);
+static int spawn_common(const char *name, task_fn fn, void *proc,
+                        const void *fpstate);
 
 /* Per-cpu state, reached through arch_get_percpu. self lets a caller that
  * holds a struct percpu * recover the pointer the arch register hands back. */
@@ -282,11 +283,11 @@ task_trampoline(void)
 int
 task_spawn(const char *name, task_fn fn)
 {
-    return spawn_common(name, fn, NULL);
+    return spawn_common(name, fn, NULL, NULL);
 }
 
 static int
-spawn_common(const char *name, task_fn fn, void *proc)
+spawn_common(const char *name, task_fn fn, void *proc, const void *fpstate)
 {
     int id = -1;
     unsigned long f = lock_irq();
@@ -305,7 +306,7 @@ spawn_common(const char *name, task_fn fn, void *proc)
         t->name = name;
         t->fn = fn;
         t->stack = stack;
-        t->sp = stack_init(stack, TASK_STACK, task_trampoline);
+        t->sp = stack_init_fp(stack, TASK_STACK, task_trampoline, fpstate);
         t->status[0] = '\0';
         t->note_head = t->note_tail = 0;
         t->parked = 0;
@@ -327,7 +328,14 @@ spawn_common(const char *name, task_fn fn, void *proc)
 int
 task_spawn_proc(const char *name, task_fn fn, void *proc)
 {
-    return spawn_common(name, fn, proc);
+    return spawn_common(name, fn, proc, NULL);
+}
+
+int
+task_spawn_proc_fp(const char *name, task_fn fn, void *proc,
+                   const void *fpstate)
+{
+    return spawn_common(name, fn, proc, fpstate);
 }
 
 void

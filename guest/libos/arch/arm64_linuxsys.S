@@ -236,9 +236,9 @@ el1t_irq:
 
     /* Save the full FP/SIMD state around the handler. This is an asynchronous
      * preemption, so every vector register is live user state; the handler may
-     * switch to another task that uses NEON, which would otherwise clobber it
-     * (the cooperative ctx_switch spills only the callee-saved d8-d15, enough
-     * for a synchronous yield but not for a preemption). Carve a 528-byte area
+     * switch to another task that uses NEON, which would otherwise clobber it.
+     * (ctx_switch now spills the full state too, so this area is belt and
+     * braces for the handler's own C code.) Carve a 528-byte area
      * on the kernel handler stack (SP_EL1), 16-byte aligned, holding q0-q31 and
      * FPSR/FPCR. SP stays on the area across the call, so a reschedule that
      * parks and resumes this stack finds it intact, mirroring the x86 ISR. */
@@ -481,6 +481,7 @@ linux_jump:
      * so only user code is preemptible. SP_EL1 is the handler stack for the
      * first exception. */
     msr     daifset, #0xf
+    bl      arch_fpstate_zero_current   /* a fresh image starts with clean FP state */
     msr     sp_el0, x1
     msr     elr_el1, x0
     mov     x2, #0x304             /* SPSR: EL1t (M=0b0100), DAIF=0b1001 (I and F clear) */

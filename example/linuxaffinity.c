@@ -36,9 +36,7 @@ main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
     check(syscall(SYS_sched_getaffinity, 0, sizeof all, &all) == sizeof all &&
           (all & 1), "getaffinity returns one long");
-    /* volatile keeps this in memory: on arm64 gcc otherwise holds it in d8, and
-     * the libOS does not carry FP registers into a forked child. */
-    volatile int ncpu = __builtin_popcountl(all);
+    int ncpu = __builtin_popcountl(all);
     printf("cpus: %d\n", ncpu);
 
     for (int c = 0; c < ncpu; c++) {

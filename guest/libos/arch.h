@@ -29,10 +29,40 @@ void arch_halt(void);
  * entry must not return; a task's entry is a trampoline that exits instead. */
 void *stack_init(void *stack, size_t size, void (*entry)(void));
 
-/* Save the current callee-saved context to *oldsp (unless oldsp is NULL, as on
- * the first switch away from a context never to be resumed), load newsp, and
- * return into the context stored there. Preserves the interrupt-enable state
- * per context, so a resumed context keeps its own masking. */
+/* Size of the arch FP save area arch_fpstate_save fills: the full vector
+ * state (arm64 q0-q31 plus FPSR/FPCR; x86-64 XSAVE/FXSAVE). Buffers handed to
+ * arch_fpstate_save or stack_init_fp are this size. */
+#if defined(__aarch64__)
+#define ARCH_FPSTATE_SIZE 528
+#else
+#define ARCH_FPSTATE_SIZE 1024
+#endif
+
+/* Like stack_init, but the first switch into the task also restores the FP
+ * state in fpstate (ARCH_FPSTATE_SIZE bytes, as arch_fpstate_save wrote it);
+ * NULL enters with a zeroed FP state. Fork and thread clone pass the parent's
+ * live state so the child resumes with its parent's vector registers. */
+void *stack_init_fp(void *stack, size_t size, void (*entry)(void),
+                    const void *fpstate);
+
+/* Save the current FP/vector state to dst (ARCH_FPSTATE_SIZE bytes, 64-byte
+ * aligned on x86-64), and restore it from src. */
+void arch_fpstate_save(void *dst);
+void arch_fpstate_restore(const void *src);
+
+/* Write a valid all-zero FP state to dst without disturbing the caller's
+ * live FP state, and zero the live FP state in place. */
+void arch_fpstate_zero(void *dst);
+void arch_fpstate_zero_current(void);
+
+/* Save the current callee-saved context and the full FP state to *oldsp
+ * (unless oldsp is NULL, as on the first switch away from a context never to
+ * be resumed), load newsp, and return into the context stored there.
+ * Preserves the interrupt-enable state per context, so a resumed context
+ * keeps its own masking. Saving the whole vector state makes the switch
+ * transparent to a Linux process parked mid-syscall, whose caller-saved
+ * vector registers are live user state the ABI would otherwise let the
+ * switch (and the next task) clobber. */
 void ctx_switch(void **oldsp, void *newsp);
 
 /* Bring up the MMU early, before the heap or any atomic runs. On AArch64 the
@@ -59,11 +89,10 @@ void arch_traps_init(unsigned long id);
 
 /* Enable the floating-point and SIMD unit on this cpu, so code built with the
  * FPU on (the guest rasterizer) can run. The rest of the library OS is built
- * integer-only and never touches these registers; the only place FP state
- * crosses a context boundary is a task switch, which each arch preserves (the
- * x86 interrupt path saves it around the handler, and the arm64 cooperative
- * switch saves the callee-saved vector registers). Must run once per cpu at
- * boot, before any task starts. */
+ * integer-only and never touches these registers; FP state crosses a context
+ * boundary only at a task switch (which saves all of it, see ctx_switch) or
+ * around a preemptive interrupt (which saves it around the handler). Must
+ * run once per cpu at boot, before any task starts. */
 void arch_fpu_init(void);
 /* Enable the CPU ring-3 containment features (SMEP, and SMAP once the kernel's
  * user accesses are all bracketed). Per-cpu; a no-op where unsupported. */

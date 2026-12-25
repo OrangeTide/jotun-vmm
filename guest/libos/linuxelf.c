@@ -7060,7 +7060,13 @@ do_fork(void)
     memcpy(csh->sigact, parent->sh->sigact, sizeof csh->sigact);
     child->sig_blocked = parent->sig_blocked;
 
-    int tid = task_spawn_proc("linux", process_entry, child);
+    /* The child resumes with the parent's FP state: capture the live vector
+     * registers (still the caller's, untouched by this integer-only kernel)
+     * before the child can be queued on another cpu. */
+    uint8_t fpstate[ARCH_FPSTATE_SIZE] __attribute__((aligned(64)));
+
+    arch_fpstate_save(fpstate);
+    int tid = task_spawn_proc_fp("linux", process_entry, child, fpstate);
     if (tid < 0) {
         sh_free_meta(csh);
         release_fds(csh);
@@ -7115,7 +7121,10 @@ do_clone_thread(uint64_t flags, uint64_t child_stack, uint64_t ptid,
         *(int *)(uintptr_t)ptid = t->tid;
     t->clear_ctid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
 
-    int tsk = task_spawn_proc("thread", process_entry, t);
+    uint8_t fpstate[ARCH_FPSTATE_SIZE] __attribute__((aligned(64)));
+
+    arch_fpstate_save(fpstate);
+    int tsk = task_spawn_proc_fp("thread", process_entry, t, fpstate);
     if (tsk < 0) {
         sh->refs--;
         kfree(t->kstack);
@@ -7227,7 +7236,10 @@ do_spawn_vfork(uint64_t flags, uint64_t child_stack)
         tf_set_sp(&child->tf, child_stack);
     child->tls = parent->tls;
 
-    int tid = task_spawn_proc("spawn", process_entry, child);
+    uint8_t fpstate[ARCH_FPSTATE_SIZE] __attribute__((aligned(64)));
+
+    arch_fpstate_save(fpstate);
+    int tid = task_spawn_proc_fp("spawn", process_entry, child, fpstate);
     if (tid < 0) {
         sh_free_meta(csh);
         release_fds(csh);

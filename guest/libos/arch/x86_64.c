@@ -4,6 +4,7 @@
  * the console is port I/O. Halt is HLT, which the host sees as a HLT exit. */
 #include "arch.h"
 #include "print.h"
+#include "string.h"
 
 #include <stdint.h>
 
@@ -48,26 +49,45 @@ arch_halt(void)
         __asm__ volatile ("hlt");
 }
 
-/* The ctx_switch restore pops RFLAGS then six callee-saved registers (r15,
- * r14, r13, r12, rbp, rbx) and rets. Lay those down with the entry as the
- * return slot. RFLAGS starts with IF clear (0x2) so the libOS kernel runs
- * non-preemptibly: the scheduler, context switches, and syscall handlers are
- * never interrupted by the event timer, so they need no extra locking. Only a
- * Linux process in user mode runs with IF set (linux_jump), so the timer
- * preempts a user compute loop and nothing else. The entry slot is 16-aligned so
- * that after the ret, rsp is 8 mod 16, as the SysV ABI promises at entry. */
+/* The ctx_switch frame (see x86_64_ctx.S): a slot holding the aligned FP
+ * save area address, the 1024-byte FP window, then the GP slots with RFLAGS
+ * on top, and the entry as the return slot just above the frame. RFLAGS
+ * starts with IF clear (0x2) so the libOS kernel runs non-preemptibly: the
+ * scheduler, context switches, and syscall handlers are never interrupted by
+ * the event timer, so they need no extra locking. Only a Linux process in
+ * user mode runs with IF set (linux_jump), so the timer preempts a user
+ * compute loop and nothing else. The entry slot is 16-aligned so that after
+ * the ret, rsp is 8 mod 16, as the SysV ABI promises at entry. The FP window
+ * gets a valid zero state, or the caller's saved state (fork/clone: the
+ * parent's). Must stay in step with x86_64_ctx.S. */
+#define CTX_FRAME 1144
+#define CTX_FP    64
+#define CTX_RFLAGS (CTX_FRAME - 8)
+
 void *
-stack_init(void *stack, size_t size, void (*entry)(void))
+stack_init_fp(void *stack, size_t size, void (*entry)(void),
+              const void *fpstate)
 {
     uintptr_t top = ((uintptr_t)stack + size) & ~(uintptr_t)15;
     uint64_t *entry_slot = (uint64_t *)(top - 16);
-    uint64_t *sp = entry_slot - 7;
+    uint8_t *sp = (uint8_t *)entry_slot - CTX_FRAME;
+    uint8_t *fp_area = (uint8_t *)(((uintptr_t)sp + CTX_FP) & ~(uintptr_t)63);
 
-    sp[0] = 0x2;                    /* RFLAGS: IF clear, reserved bit 1 */
-    for (int i = 1; i < 7; i++)
-        sp[i] = 0;                  /* r15, r14, r13, r12, rbp, rbx */
+    memset(sp, 0, CTX_FRAME);
+    *(uint64_t *)sp = (uint64_t)(uintptr_t)fp_area;  /* fp_ptr slot */
+    *(uint64_t *)(sp + CTX_RFLAGS) = 0x2;            /* RFLAGS: IF clear */
+    if (fpstate)
+        memcpy(fp_area, fpstate, ARCH_FPSTATE_SIZE);
+    else
+        arch_fpstate_zero(fp_area);
     *entry_slot = (uint64_t)(uintptr_t)entry;
     return sp;
+}
+
+void *
+stack_init(void *stack, size_t size, void (*entry)(void))
+{
+    return stack_init_fp(stack, size, entry, NULL);
 }
 
 /****************************************************************
@@ -355,6 +375,9 @@ arch_traps_init(unsigned long id)
  * AVX) rather than FXSAVE. Read by the interrupt stub in x86_64_isr.S, so it is
  * a plain global, not static. Set by arch_fpu_init when XSAVE is available. */
 uint8_t fpu_use_xsave;
+/* Whether AVX is enabled in XCR0 (so vzeroupper is safe to execute). Read by
+ * arch_fpstate_zero_current in x86_64_ctx.S. */
+uint8_t fpu_use_avx;
 /* The XSAVE area size for the enabled XCR0 state, for a sanity check against the
  * fixed buffer the interrupt stub carves. */
 static uint32_t xsave_area_size;
@@ -434,6 +457,8 @@ arch_fpu_init(void)
         return;                     /* fpu_use_xsave stays 0 */
     }
     fpu_use_xsave = 1;
+    if (c & (1u << 28))             /* AVX is in XCR0 now */
+        fpu_use_avx = 1;
 }
 
 /* Enable the CPU's ring-3 containment features that back privilege separation.
