@@ -4,6 +4,7 @@ echo.elf
 libos.elf
 castool
 jbundle
+joci
 brokerd
 authd
 jmint

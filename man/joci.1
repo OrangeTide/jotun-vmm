@@ -1,0 +1,80 @@
+.TH JOCI 1 "December 2026" "jotun" "User Commands"
+.SH NAME
+joci \- import Docker and OCI container images into a smolvfs depot
+.SH SYNOPSIS
+.B joci import
+.BI \-d " depot"
+.RI [ \-\-ref " " name ]
+.RI [ \-\-name " " label ]
+.RI [ \-\-arch " " token ]...
+.I oci-layout
+.br
+.B joci pull
+.BI \-d " depot"
+.RI [ \-\-ref " " name ]
+.RI [ \-\-name " " label ]
+.RI [ \-\-arch " " token ]...
+.RI [ \-\-cache " " dir ]
+.RI [ \-\-creds\-file " " file ]
+.RI [ \-u | \-\-user " " name ]
+.RI [ \-\-password\-stdin ]
+.RI [ \-\-no\-prompt ]
+.RI [ \-\-plain\-http ]
+.IR image [: tag | @ digest ]
+.SH DESCRIPTION
+.B joci
+imports Docker and OCI images into a smolvfs depot as version 2
+.B imageset
+objects carrying both the flattened root tree (per architecture) and a
+.B runconf 1
+blob containing the image's entrypoint, command, environment, working
+directory, and user.
+Every blob is verified against its SHA-256 digest and unpacked
+.B diff_id
+before entering the depot. Plain tar, gzip, and zstd layers are supported.
+.SH OPTIONS
+.TP
+.BI \-d " depot"
+Destination smolvfs depot directory.
+.TP
+.BI \-\-ref " name"
+Ref to commit in the depot (default
+.BR root ).
+.TP
+.BI \-\-name " label"
+Human-readable name recorded in the imageset object.
+.TP
+.BI \-\-arch " token"
+Architecture to import
+.RI ( x86_64 ", " aarch64 ).
+Repeatable; defaults to the host architecture.
+.TP
+.BI \-\-cache " dir"
+Blob cache directory for
+.B pull
+(default
+.I $JOCI_CACHE
+or
+.IR ~/.cache/jotun/joci ).
+.TP
+.BI \-\-creds\-file " file"
+Docker-format JSON credentials file (default
+.IR ~/.docker/config.json ).
+.TP
+.BI \-u ", " \-\-user " name"
+Registry username for
+.BR pull .
+.TP
+.B \-\-password\-stdin
+Read the registry password from standard input (requires
+.BR \-\-user ).
+.TP
+.B \-\-no\-prompt
+Disable interactive credential prompting on
+.IR /dev/tty .
+.TP
+.B \-\-plain\-http
+Allow plain HTTP for loopback registries
+.RI ( localhost ", " 127.0.0.1 ", " ::1 ).
+.SH SEE ALSO
+.BR jotun (1)

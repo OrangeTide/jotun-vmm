@@ -195,6 +195,28 @@ castool: $(CASTOOL_SRC)
 jbundle: host/jbundle.c $(SMOLVFS_SRC)
 	$(CC) $(CFLAGS) -o $@ $^
 
+# joci imports Docker and OCI images into a depot as an imageset. It is the only
+# tool that links libcurl (registry transport over TLS) and libzstd (zstd
+# layers), so it stays a separate, opt-in target: a plain `make` needs neither,
+# and `make joci` builds it when those libraries are present. gzip/deflate
+# layers decode through the vendored miniz. Install the libraries' development
+# packages (libcurl*-dev and libzstd-dev) if the build cannot find their
+# headers.
+LIBCURL_CFLAGS := $(shell pkg-config --cflags libcurl 2>/dev/null)
+LIBCURL_LIBS   := $(shell pkg-config --libs libcurl 2>/dev/null)
+ifeq ($(LIBCURL_LIBS),)
+    LIBCURL_LIBS := -lcurl
+endif
+LIBZSTD_CFLAGS := $(shell pkg-config --cflags libzstd 2>/dev/null)
+LIBZSTD_LIBS   := $(shell pkg-config --libs libzstd 2>/dev/null)
+ifeq ($(LIBZSTD_LIBS),)
+    LIBZSTD_LIBS := -lzstd
+endif
+JOCI_SRC = host/joci.c host/sha256.c host/json.c $(SMOLVFS_SRC)
+joci: $(JOCI_SRC)
+	$(CC) $(CFLAGS) $(LIBCURL_CFLAGS) $(LIBZSTD_CFLAGS) -o $@ $^ \
+	    $(LIBCURL_LIBS) $(LIBZSTD_LIBS)
+
 # Multi-arch image build. The native arch reuses the tested libos.elf; every
 # other arch is cross-built with clang + lld to a freestanding ELF. The per-arch
 # guest flags are self-contained here, independent of the native single-arch
@@ -522,7 +544,7 @@ uninstall:
 	-rmdir $(DESTDIR)$(libexecdir) 2>/dev/null
 
 clean:
-	rm -f $(TARGET) libos.elf castool jbundle
+	rm -f $(TARGET) libos.elf castool jbundle joci
 	rm -rf $(BUNDLE_DEPOT) image-depot bundle-staging build
 
 .PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-smoke linux-tmp-mount linux-cmdline linux-run linux-kernel-demo
