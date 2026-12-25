@@ -82,4 +82,10 @@ const char *boot_user(uint32_t *len);
  * "debug" or "jotun.debug", or guest env contains "JOTUN_DEBUG=1"). */
 int boot_debug(void);
 
+/* Copy the host's 32-byte entropy seed into out and zero the field in the
+ * boot block, so no guest process can read it afterwards. Returns 0 on
+ * success, -1 when the block is absent or the seed is all zero (the host
+ * supplied none). Call once, before any process exists. */
+int boot_take_seed(uint8_t *out);
+
 #endif /* LIBOS_BOOT_H */

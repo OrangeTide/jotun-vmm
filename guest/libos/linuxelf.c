@@ -22,6 +22,7 @@
 #include "mem.h"
 #include "ns.h"
 #include "p9.h"
+#include "random.h"
 #include "string.h"
 #include "task.h"
 #include "jotun_boot.h"      /* JOTUN_BOOT_RWMOUNT_MAX */
@@ -1683,7 +1684,7 @@ open_dev(int kind, long flags)
 }
 
 /* read() from a /dev node. zero and full yield an endless run of zero bytes;
- * random and urandom yield a (non-cryptographic) pseudo-random stream; the rest
+ * random and urandom yield the guest's cryptographic random stream; the rest
  * are at end of file. */
 static long
 dev_read(int kind, void *buf, unsigned long count)
@@ -1694,15 +1695,9 @@ dev_read(int kind, void *buf, unsigned long count)
         memset(buf, 0, count);
         return (long)count;
     case DEV_RANDOM:
-    case DEV_URANDOM: {
-        uint8_t *b = buf;
-        uint64_t s = arch_cycles();
-        for (unsigned long i = 0; i < count; i++) {
-            b[i] = (uint8_t)(s >> 24);
-            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
-        }
+    case DEV_URANDOM:
+        random_bytes(buf, count);
         return (long)count;
-    }
     default:                    /* null, tty, console, std*, and anything else */
         return 0;               /* EOF */
     }
@@ -8219,16 +8214,18 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return sock_read(f, (void *)a2, (unsigned long)a3);
     }
     case SYS_getrandom: {
+        /* getrandom(buf, len, flags): the generator never blocks, so
+         * GRND_NONBLOCK and GRND_RANDOM change nothing; any other flag bit
+         * is EINVAL, as on Linux. */
         uint8_t *buf = (uint8_t *)a1;
         unsigned long len = (unsigned long)a2;
+
+        if (a3 & ~7ULL)
+            return -LERR_INVAL;
         if (len && !user_ok((uint64_t)a1, len))
             return -LERR_FAULT;
-        uint64_t s = arch_cycles();
-        for (unsigned long i = 0; i < len; i++) {
-            buf[i] = (uint8_t)s;
-            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
-        }
-        return (long)len;               /* not cryptographic; a startup seed */
+        random_bytes(buf, len);
+        return (long)len;
     }
     case SYS_prlimit64: {
         /* prlimit64(pid, resource, new, old): report the descriptor cap
@@ -9137,15 +9134,13 @@ build_stack_vec(const char *const *argv, int argc,
      * stops any scan that runs past AT_RANDOM. */
     uint8_t *sp = (uint8_t *)(uintptr_t)(LINUX_USTACK_TOP - PAGE_SIZE);
 
-    /* 16 bytes for AT_RANDOM at the top of the block, seeded from the cycle
-     * counter, as Linux places it, above the argv and env strings. */
+    /* 16 bytes for AT_RANDOM at the top of the block, from the guest's
+     * cryptographic generator, as Linux places it, above the argv and
+     * env strings. */
     sp -= 16;
     uint8_t *rnd = sp;
-    uint64_t seed = arch_cycles();
-    for (int k = 0; k < 16; k++) {
-        rnd[k] = (uint8_t)seed;
-        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-    }
+
+    random_bytes(rnd, 16);
 
     for (int i = envc - 1; i >= 0; i--) {
         size_t len = strlen(envp[i]) + 1;

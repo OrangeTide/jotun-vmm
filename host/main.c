@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -305,6 +306,15 @@ setup_bootinfo(struct guest *gp, int gargc, char **gargv, char **envv,
     memset(b, 0, sizeof(*b));
     b->magic = JOTUN_BOOT_MAGIC;
     b->version = JOTUN_BOOT_VERSION;
+
+    /* The guest's only entropy: a fresh OS-random seed per boot. Without it
+     * the guest has no safe source for getrandom or AT_RANDOM, so a failure
+     * here refuses the boot rather than letting the guest fall back to a
+     * predictable generator. */
+    if (getentropy(b->seed, sizeof b->seed) != 0) {
+        fprintf(stderr, "[boot] cannot get entropy from the host OS\n");
+        return -1;
+    }
     b->ram_size = gp->gm.size;
     b->timer_hz = g_timer_hz;       /* 0 when no preemption timer is running */
 

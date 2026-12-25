@@ -244,6 +244,23 @@ boot_user(uint32_t *len)
     return user;
 }
 
+int
+boot_take_seed(uint8_t *out)
+{
+    if (!info)
+        return -1;
+    struct jotun_bootinfo *b = (struct jotun_bootinfo *)info;
+    uint32_t any = 0;
+
+    for (int i = 0; i < 32; i++)
+        any |= b->seed[i];
+    if (!any)
+        return -1;              /* the host supplied no seed */
+    memcpy(out, b->seed, 32);
+    memset(b->seed, 0, sizeof b->seed);
+    return 0;
+}
+
 static int
 has_token(const char *s, uint32_t len, const char *tok)
 {

@@ -17,6 +17,7 @@
 #include "net.h"
 #include "ns.h"
 #include "p9.h"
+#include "random.h"
 #include "print.h"
 #include "task.h"
 #ifdef JOTUN_USB
@@ -107,6 +108,13 @@ kmain(unsigned long id)
     if (id == 0) {
         if (boot_debug())
             con_puts("libos up\n");
+        /* Seed the entropy generator from the host boot block before any
+         * task or process exists, and halt without one: a guest running on
+         * a predictable generator would hand out guessable keys. */
+        if (random_init_from_boot() != 0) {
+            con_puts("boot: no entropy seed from host\n");
+            arch_halt();
+        }
         heap_init();
         heap_selftest();
         show_boot_params();

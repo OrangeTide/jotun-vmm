@@ -166,7 +166,7 @@ LIBOS_SRC_COMMON = guest/libos/main.c guest/libos/mem.c guest/libos/task.c \
     guest/libos/boot.c guest/libos/p9.c guest/libos/elfload.c \
     guest/libos/ns.c guest/libos/net.c \
     guest/libos/string.c guest/libos/fmt.c \
-    guest/libos/print.c \
+    guest/libos/print.c guest/libos/random.c \
     guest/libos/linuxelf.c $(USB_GUEST_SRC)
 LIBOS_SRC = $(LIBOS_SRC_COMMON) $(LIBOS_ARCH)
 

@@ -18,7 +18,7 @@
 /* Sentinel and version, so the guest can tell a block was placed and that the
  * two sides agree on the layout. */
 #define JOTUN_BOOT_MAGIC    0x4a4f5442u     /* a fixed sentinel, "JOTB" */
-#define JOTUN_BOOT_VERSION  9u
+#define JOTUN_BOOT_VERSION  10u
 
 /* console_flags bits. INTERACTIVE marks a guest whose console is wired to a
  * live host terminal: stdin delivers keystrokes and the guest runs a tty line
@@ -40,7 +40,8 @@
  * kernel command line follows them (cmdline_len bytes, no terminator counted),
  * then the initial working directory (cwd_len bytes, likewise unterminated).
  * blob_len is the total bytes used. The init program is argv[0]. Version 7
- * added cwd_len; version 6 blocks had no working directory. */
+ * added cwd_len; version 6 blocks had no working directory. Version 10 added
+ * the entropy seed. */
 struct jotun_bootinfo {
     uint32_t magic;
     uint32_t version;
@@ -92,6 +93,14 @@ struct jotun_bootinfo {
     /* Length of the initial user spec ("uid[:gid]" or "user[:group]") in
      * blob[], right after cwd. Empty means root (0:0). */
     uint32_t user_len;
+    /* Guest entropy seed (version 10): 32 bytes from the host OS random
+     * source, filled fresh on every boot. The guest copies it into its
+     * random generator before any process exists and zeroes this field, so
+     * no guest process can read it back. An all-zero field means the host
+     * supplied no seed; the guest refuses to run without one. It is the only
+     * entropy a guest ever gets: there is no snapshot or restore path that
+     * would replay it. */
+    uint8_t  seed[32];
     uint8_t  blob[JOTUN_BOOT_BLOB_MAX];
 };
 
