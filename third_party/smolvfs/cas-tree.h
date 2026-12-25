@@ -18,6 +18,18 @@
 #define CAS_TREE_S_IFDIR  0040000
 #define CAS_TREE_S_IFREG  0100000
 
+/* Special files.  Every non-directory entry names a blob, so an entry of
+ * one of these types is stored, verified, fetched and collected like a
+ * file; only the mode says how to read the blob:
+ *   IFLNK           the link target, verbatim, with no terminator
+ *   IFCHR, IFBLK    "major:minor" in decimal, with no terminator
+ *   IFIFO, IFSOCK   empty */
+#define CAS_TREE_S_IFLNK  0120000
+#define CAS_TREE_S_IFCHR  0020000
+#define CAS_TREE_S_IFBLK  0060000
+#define CAS_TREE_S_IFIFO  0010000
+#define CAS_TREE_S_IFSOCK 0140000
+
 #define CAS_TREE_USE_HTREE 0x1
 
 /****************************************************************

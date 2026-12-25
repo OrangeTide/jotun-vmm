@@ -220,6 +220,24 @@ cas_vrec_decode(const unsigned char *buf, size_t len,
 int
 cas_vrec_address(const unsigned char rec[CAS_VREC_LEN], char *hash_out);
 
+/** Extract the addresses a record names -- its root and its predecessor --
+ *  without verifying the signature or the key binding.
+ *
+ *  This is for reachability only, such as garbage collection, which must
+ *  behave the same whether or not a signing backend is compiled in, and
+ *  must not turn on trust: an object a local ref already points to is kept
+ *  whether or not the record still verifies.  Every other use wants
+ *  cas_vrec_decode, which verifies and offers no unverified parse.
+ *
+ *  root_out and prev_out each need CAS_HASH_HEX + 1 bytes; prev_out is set
+ *  to "" when the record is first in its chain.  Returns CAS_OK, or
+ *  CAS_SIGN_EBADFORM if the length or magic is wrong.
+ */
+int
+cas_vrec_refs(const unsigned char *buf, size_t len,
+              char root_out[CAS_HASH_HEX + 1],
+              char prev_out[CAS_HASH_HEX + 1]);
+
 /****************************************************************
  * Chains
  ****************************************************************

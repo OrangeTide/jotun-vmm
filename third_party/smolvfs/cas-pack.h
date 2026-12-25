@@ -182,7 +182,10 @@ typedef int (*cas_pack_keep_fn)(const char *hash, void *ctx);
  *  left out of the new pack, so a caller that keeps only reachable objects
  *  compacts the store, dropping unreachable ones that were trapped in the
  *  pack.  A NULL keep packs everything, identical to cas_pack_create_z.
- *  If every object is dropped, an empty pack is written.
+ *  If the filter keeps nothing (which happens only when no object is
+ *  reachable at all), the existing pack is left in place rather than
+ *  replaced with an empty one, so a transiently missing ref cannot wipe the
+ *  store; the loose sweep still reclaims unreachable loose objects.
  *
  *  Reachability is a tree-layer concept, so this is the primitive the
  *  tree layer drives; cas_tree_gc_pack is the intended caller.
@@ -198,12 +201,15 @@ cas_pack_create_filtered(struct cas *store, const char *path, int policy,
  *  Intended to run after cas_pack_create/cas_pack_create_z, which commits
  *  the pack durably.  This opens that committed pack fresh and, for each
  *  loose object, deletes the loose copy only after confirming the pack
- *  holds a retrievable, address-correct copy (a re-encoded htree is
- *  confirmed by a successful decode, since its address is not the hash of
- *  its stored bytes).  An object is therefore reachable through the pack
- *  at every instant, including across a crash.  If the pack at path is
- *  missing or invalid, no object has a pack copy, so nothing is removed
- *  and CAS_OK is returned with *removed_out set to 0.
+ *  holds a retrievable, address-correct copy.  An ordinary object's pack
+ *  copy is re-hashed and compared to its address.  A re-encoded htree is
+ *  addressed by its canonical text form rather than its stored bytes and
+ *  the pack data region has no checksum of its own, so this base entry
+ *  point can only confirm it decodes -- which a flipped byte can survive.
+ *  Use cas_pack_reclaim_verified for an htree-safe reclaim.  An object is
+ *  reachable through the pack at every instant, including across a crash.
+ *  If the pack at path is missing or invalid, no object has a pack copy,
+ *  so nothing is removed and CAS_OK is returned with *removed_out set to 0.
  *
  *  If non-NULL, *removed_out receives the number of loose objects deleted.
  *  Returns CAS_OK on success.
@@ -254,6 +260,21 @@ cas_pack_fsck(struct cas_pack *pack, cas_fsck_fn fn, void *ctx);
  */
 typedef int (*cas_pack_verify_fn)(const char *type, const void *data,
                                   size_t len, const char *hash);
+
+/** Like cas_pack_reclaim, but verify a re-encoded object's pack copy with
+ *  `verify` before dropping its loose copy.
+ *
+ *  Pass cas_tree_check_object (it matches cas_pack_verify_fn): for an htree
+ *  it re-derives the canonical text and confirms it hashes to the address,
+ *  so a corrupt pack copy -- which the plain reclaim's decode-only check
+ *  would accept -- is caught before the loose copy, possibly the only good
+ *  one, is removed.  Ordinary objects are re-hashed as in cas_pack_reclaim,
+ *  whether or not a verifier is given.  A NULL verify behaves exactly like
+ *  cas_pack_reclaim.
+ */
+int
+cas_pack_reclaim_verified(struct cas *store, const char *path,
+                          cas_pack_verify_fn verify, uint64_t *removed_out);
 
 /** Merge every object from a packfile into store, deduplicated by
  *  address.  A failed check aborts with CAS_ERR before that object is

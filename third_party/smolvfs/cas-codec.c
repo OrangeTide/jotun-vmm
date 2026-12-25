@@ -203,6 +203,13 @@ cas_codec_region_decode(const unsigned char *region, size_t region_size,
         return CAS_OK;
     }
 
+    /* Reject an unknown codec tag before the zero-length shortcut or any
+     * allocation: otherwise a crafted header decodes to empty under an
+     * unsupported tag (H-044), or drives a large allocation that the decode
+     * then rejects for the unknown codec (H-043). */
+    if (!cas_codec_supported(codec))
+        return CAS_ETYPE;
+
     if (plaintext_len == 0) {
         /* nothing to decode; an empty object is never compressed */
         *data = NULL;
@@ -218,7 +225,11 @@ cas_codec_region_decode(const unsigned char *region, size_t region_size,
         plaintext_len / payload_len > CAS_CODEC_MAX_RATIO)
         return CAS_ERR;
 
-    unsigned char *buf = malloc(plaintext_len);
+    /* calloc, not malloc: a decoder (a CAS_CODEC_USER one in particular)
+     * that returns CAS_OK without filling the whole buffer would otherwise
+     * leave uninitialized heap in the plaintext.  Zeroing first makes an
+     * under-writing decoder yield deterministic zeros, not a leak (H-047). */
+    unsigned char *buf = calloc(1, plaintext_len);
 
     if (!buf)
         return CAS_ENOMEM;

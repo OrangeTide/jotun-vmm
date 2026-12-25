@@ -6,6 +6,7 @@
 
 #include "cas-tree.h"
 #include "cas-pack.h"
+#include "cas-imageset.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -186,6 +187,12 @@ cas_tree_dir_add(struct cas_tree_dir *dir,
     if (nlen == 0 || nlen > CAS_TREE_NAME_MAX)
         return CAS_ERR;
     if (strchr(e->name, '/') || strchr(e->name, '\n'))
+        return CAS_ERR;
+    /* "." and ".." are not real directory children: admitting them is the
+     * root of a path escape when a consumer joins the name onto a directory
+     * path (castool export did; see H-057).  vfs.c and cas.c already reject
+     * them on their own paths, so reject them here too (H-036). */
+    if (strcmp(e->name, ".") == 0 || strcmp(e->name, "..") == 0)
         return CAS_ERR;
     if (!valid_utf8(e->name, nlen))
         return CAS_ERR;
@@ -729,12 +736,27 @@ static int
 parse_entry(const char *line, size_t linelen,
             struct cas_tree_entry *e)
 {
+    /* sscanf scans a C string and ignores linelen, so on a line with fewer
+     * than five numeric fields it reads across the terminating newline and,
+     * on a short final line, past the end of the object buffer (a crash at a
+     * guard page).  Copy the line into a bounded, NUL-terminated buffer
+     * first.  A valid entry is well under this size (a six-digit mode, three
+     * small integers, a timestamp, a 64-hex hash and a name up to
+     * CAS_TREE_NAME_MAX, with single-space separators), so a longer line is
+     * rejected rather than parsed. */
+    char buf[512];
+
+    if (linelen >= sizeof(buf))
+        return CAS_ERR;
+    memcpy(buf, line, linelen);
+    buf[linelen] = '\0';
+
     unsigned int mode;
     long long mtime_s;
     int mtime_ns;
     int n = 0;
 
-    if (sscanf(line, "%o %d %d %lld %d %n",
+    if (sscanf(buf, "%o %d %d %lld %d %n",
                &mode, &e->uid, &e->gid,
                &mtime_s, &mtime_ns, &n) < 5)
         return CAS_ERR;
@@ -746,13 +768,26 @@ parse_entry(const char *line, size_t linelen,
     if ((size_t)n + CAS_HASH_HEX + 2 > linelen)
         return CAS_ERR;
 
-    memcpy(e->hash, line + n, CAS_HASH_HEX);
+    memcpy(e->hash, buf + n, CAS_HASH_HEX);
     e->hash[CAS_HASH_HEX] = '\0';
 
-    if (line[n + CAS_HASH_HEX] != ' ')
+    /* The hash field is a content address, and every consumer of a loaded
+     * tree turns it into a path component: gc and fsck walk it, castool
+     * export writes under it, a downloader fetches and stores it.  A byte
+     * that is not a hex digit ('/' or '.' among them) is the root of a path
+     * escape, so require the 64 lowercase hex digits the store always emits
+     * rather than carry an attacker's bytes forward (see cas-fetch H-071). */
+    for (size_t i = 0; i < CAS_HASH_HEX; i++) {
+        char c = e->hash[i];
+
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return CAS_ERR;
+    }
+
+    if (buf[n + CAS_HASH_HEX] != ' ')
         return CAS_ERR;
 
-    const char *name = line + n + CAS_HASH_HEX + 1;
+    const char *name = buf + n + CAS_HASH_HEX + 1;
     size_t namelen = linelen - (size_t)(n + CAS_HASH_HEX + 1);
 
     if (namelen == 0 || namelen > CAS_TREE_NAME_MAX)
@@ -899,7 +934,7 @@ valid_hex_hash(const char *hash)
 static int
 fsync_dir(const char *dirpath)
 {
-    int fd = open(dirpath, O_RDONLY | O_DIRECTORY);
+    int fd = open(dirpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
     if (fd < 0)
         return -1;
@@ -1006,7 +1041,7 @@ cas_tree_ref_commit(struct cas_tree *ct, const char *name,
         (int)sizeof(roottmp))
         return CAS_ERR;
 
-    int lockfd = open(lockpath, O_CREAT | O_WRONLY, 0644);
+    int lockfd = open(lockpath, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
 
     if (lockfd < 0)
         return CAS_EIO;
@@ -1197,7 +1232,7 @@ cas_tree_log_truncate(struct cas_tree *ct, const char *name,
         (int)sizeof(logtmp))
         return CAS_ERR;
 
-    int lockfd = open(lockpath, O_CREAT | O_WRONLY, 0644);
+    int lockfd = open(lockpath, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
 
     if (lockfd < 0)
         return CAS_EIO;
@@ -1396,8 +1431,15 @@ cas_tree_ref_foreach(struct cas_tree *ct, cas_tree_ref_fn fn,
 
     DIR *dp = opendir(refdir);
 
-    if (!dp)
-        return CAS_OK;
+    if (!dp) {
+        /* No refs directory yet means no refs, which is an ordinary empty
+         * state.  Any other failure (permission, I/O) must not look like an
+         * empty ref set: a caller such as gc would then treat every object
+         * as unreachable and sweep live data. */
+        if (errno == ENOENT)
+            return CAS_OK;
+        return CAS_EIO;
+    }
 
     struct dirent *ent;
 
@@ -1603,11 +1645,123 @@ cas_tree_put_checked(struct cas_tree *ct, const char *type,
     return cas_put_object_at(ct->store, type, data, len, hash);
 }
 
+/* Cap on directory-tree recursion in fsck.  A tree, or an imageset whose
+ * variant roots are trees, can nest arbitrarily; descending it recursively
+ * grows the stack by a few kilobytes a level and overflows on a deep enough
+ * chain.  No real directory tree approaches this depth, so a deeper one is
+ * reported as corrupt rather than followed. */
+#define CAS_TREE_FSCK_MAX_DEPTH 256
+
 static int
 fsck_tree(struct cas_tree *ct, const char *path,
           const char *tree_hash, cas_tree_fsck_fn fn, void *ctx,
-          int *errors)
+          int *errors, int depth);
+
+struct fsck_imageset_ctx {
+    struct cas_tree *ct;
+    const char *ihash;
+    cas_tree_fsck_fn fn;
+    void *ctx;
+    int *errors;
+    int stop;
+    int depth;
+};
+
+static int
+fsck_imageset_ref(enum cas_imageset_ref_kind kind, const char *variant,
+                  const char *hash, void *ctx)
 {
+    struct fsck_imageset_ctx *fc = ctx;
+    char path[160];
+
+    if (snprintf(path, sizeof(path), "/[%s]%s", variant,
+                 kind == CAS_IMAGESET_REF_CONFIG ? "/config" : "")
+            >= (int)sizeof(path)) {
+        (*fc->errors)++;
+        if (fc->fn && fc->fn("/", fc->ihash, CAS_TREE_FSCK_CORRUPT,
+                             fc->ctx))
+            fc->stop = 1;
+        return 1;
+    }
+
+    if (kind == CAS_IMAGESET_REF_VARIANT) {
+        if (fsck_tree(fc->ct, path, hash, fc->fn, fc->ctx, fc->errors,
+                      fc->depth + 1))
+            fc->stop = 1;
+        return fc->stop;
+    }
+
+    /* A config blob is a leaf object: verify it as one object rather than
+     * descending into it as if it were a tree. */
+    int status = cas_fsck_object(cas_tree_cas(fc->ct), hash);
+    if (status == CAS_FSCK_OK)
+        return 0;
+    if (status == CAS_FSCK_NOCODEC) {
+        if (fc->fn && fc->fn(path, hash, CAS_TREE_FSCK_NOCODEC, fc->ctx))
+            fc->stop = 1;
+        return fc->stop;
+    }
+    (*fc->errors)++;
+    int report = (status == CAS_FSCK_IOERR || status == CAS_FSCK_BADNAME)
+        ? CAS_TREE_FSCK_MISSING : CAS_TREE_FSCK_CORRUPT;
+    if (fc->fn && fc->fn(path, hash, report, fc->ctx))
+        fc->stop = 1;
+    return fc->stop;
+}
+
+static int
+fsck_imageset(struct cas_tree *ct, const char *ihash,
+              const uint8_t *data, size_t len, cas_tree_fsck_fn fn,
+              void *ctx, int *errors, int depth)
+{
+    /* Verify the imageset object's own bytes against its address.  Unlike a
+     * "tree", a foreign type is not checked by cas_tree_verify, so without
+     * this a corrupt-but-parseable imageset would pass while its stored
+     * bytes no longer hashed to its name. */
+    int status = cas_fsck_object(cas_tree_cas(ct), ihash);
+
+    if (status == CAS_FSCK_NOCODEC) {
+        if (fn && fn("/", ihash, CAS_TREE_FSCK_NOCODEC, ctx))
+            return 1;
+        return 0;
+    }
+    if (status != CAS_FSCK_OK) {
+        (*errors)++;
+        int report = (status == CAS_FSCK_IOERR || status == CAS_FSCK_BADNAME)
+            ? CAS_TREE_FSCK_MISSING : CAS_TREE_FSCK_CORRUPT;
+        if (fn && fn("/", ihash, report, ctx))
+            return 1;
+        return 0;
+    }
+
+    struct fsck_imageset_ctx fc = { ct, ihash, fn, ctx, errors, 0, depth };
+    int rc = cas_imageset_walk(data, len, fsck_imageset_ref, &fc);
+
+    if (fc.stop)
+        return 1;
+    if (rc != CAS_OK) {
+        (*errors)++;
+        if (fn && fn("/", ihash, CAS_TREE_FSCK_CORRUPT, ctx))
+            return 1;
+    }
+    return 0;
+}
+
+static int
+fsck_tree(struct cas_tree *ct, const char *path,
+          const char *tree_hash, cas_tree_fsck_fn fn, void *ctx,
+          int *errors, int depth)
+{
+    if (depth > CAS_TREE_FSCK_MAX_DEPTH) {
+        /* Too deep to descend safely; report rather than recurse into a
+         * stack overflow.  Reused CAS_TREE_FSCK_CORRUPT because an
+         * unfollowably deep tree is not a usable one. */
+        (*errors)++;
+        if (fn && fn(path, tree_hash, CAS_TREE_FSCK_CORRUPT, ctx))
+            return 1;
+        return 0;
+    }
+
     int status = cas_tree_verify(ct, tree_hash);
 
     if (status == CAS_FSCK_NOCODEC) {
@@ -1618,6 +1772,18 @@ fsck_tree(struct cas_tree *ct, const char *path,
         return 0;
     }
     if (status == CAS_FSCK_FOREIGN) {
+        struct cas_file cf;
+        char type[CAS_TYPE_MAX + 1];
+        if (cas_open_object(ct->store, &cf, tree_hash, type,
+                            sizeof(type)) == CAS_OK) {
+            if (strcmp(type, CAS_IMAGESET_TYPE) == 0) {
+                int stop = fsck_imageset(ct, tree_hash, cf.data, cf.len,
+                                         fn, ctx, errors, depth + 1);
+                cas_close(&cf);
+                return stop;
+            }
+            cas_close(&cf);
+        }
         /* A ref may name any object, and a signed topic head names a
          * version record on purpose.  Report it and stop descending;
          * whoever understands the type is the one who can check it. */
@@ -1661,7 +1827,8 @@ fsck_tree(struct cas_tree *ct, const char *path,
         int type = e->mode & CAS_TREE_S_IFMT;
 
         if (type == CAS_TREE_S_IFDIR) {
-            if (fsck_tree(ct, childpath, e->hash, fn, ctx, errors)) {
+            if (fsck_tree(ct, childpath, e->hash, fn, ctx, errors,
+                          depth + 1)) {
                 cas_tree_dir_free(&dir);
                 return 1;
             }
@@ -1702,7 +1869,7 @@ cas_tree_fsck_root(struct cas_tree *ct, const char *root_hash,
 {
     int errors = 0;
 
-    fsck_tree(ct, "/", root_hash, fn, ctx, &errors);
+    fsck_tree(ct, "/", root_hash, fn, ctx, &errors, 0);
     return errors ? CAS_ERR : CAS_OK;
 }
 
@@ -1724,7 +1891,7 @@ fsck_ref(const char *name, void *ctx)
 
     int errors = 0;
 
-    fsck_tree(fc->ct, "/", hash, fc->fn, fc->ctx, &errors);
+    fsck_tree(fc->ct, "/", hash, fc->fn, fc->ctx, &errors, 0);
     fc->errors += errors;
     return 0;
 }

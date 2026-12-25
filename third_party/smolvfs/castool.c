@@ -11,6 +11,7 @@
 #include "version.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -585,10 +586,63 @@ cmd_import(struct cas_tree *ct, int argc, char **argv)
  * export
  ****************************************************************/
 
+/* Cap export recursion so a crafted deep tree cannot overflow the stack or
+ * silently truncate the 4096-byte path buffers (H-058). */
+#define EXPORT_MAX_DEPTH 256
+
+/* A symlink target from an untrusted tree must not point outside the tree
+ * being extracted.  Reject an absolute target and any ".." path component,
+ * so a link cannot be aimed at the host filesystem (H-059).  This is
+ * conservative: it also rejects a legitimate relative link that climbs with
+ * "..", which a tree built by this tool does not produce. */
+static int
+unsafe_symlink_target(const char *t)
+{
+	if (t[0] == '/')
+		return 1;
+	for (const char *p = t; *p; ) {
+		if (p[0] == '.' && p[1] == '.' &&
+		    (p[2] == '\0' || p[2] == '/'))
+			return 1;
+		/* advance to the start of the next path component */
+		while (*p && *p != '/')
+			p++;
+		while (*p == '/')
+			p++;
+	}
+	return 0;
+}
+
+/* Write len bytes to fd, retrying short writes.  Returns 0 or -1. */
+static int
+export_write(int fd, const void *data, size_t len)
+{
+	const char *p = data;
+
+	while (len > 0) {
+		ssize_t n = write(fd, p, len);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		p += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
 static int
 export_tree_r(struct cas_tree *ct, const char *hash,
-              const char *destdir)
+              const char *destdir, int depth)
 {
+	if (depth > EXPORT_MAX_DEPTH) {
+		fprintf(stderr, "%s: tree too deep to export at '%s'\n",
+		        progname, destdir);
+		return 1;
+	}
+
 	struct cas_tree_dir dir;
 	int rc = cas_tree_load(ct, hash, &dir);
 
@@ -602,51 +656,155 @@ export_tree_r(struct cas_tree *ct, const char *hash,
 		struct cas_tree_entry *e = &dir.entries[i];
 		char path[4096];
 
-		snprintf(path, sizeof(path), "%s/%s", destdir, e->name);
+		/* The entry name is attacker-controlled bytes from a (possibly
+		 * crafted) tree, and cas_tree_dir_add admits "." and "..".  A
+		 * slash, "." or ".." here would let export escape destdir (a
+		 * ".." directory entry makes the recursion write into the parent),
+		 * so reject it before building any path. */
+		if (e->name[0] == '\0' || strchr(e->name, '/') ||
+		    strcmp(e->name, ".") == 0 || strcmp(e->name, "..") == 0) {
+			fprintf(stderr, "%s: refusing unsafe entry name '%s'\n",
+			        progname, e->name);
+			cas_tree_dir_free(&dir);
+			return 1;
+		}
+
+		/* Refuse a path that would not fit rather than truncate it into
+		 * some other location (H-058). */
+		if (snprintf(path, sizeof(path), "%s/%s", destdir, e->name) >=
+		    (int)sizeof(path)) {
+			fprintf(stderr, "%s: path too long under '%s'\n",
+			        progname, destdir);
+			cas_tree_dir_free(&dir);
+			return 1;
+		}
 
 		int type = e->mode & CAS_TREE_S_IFMT;
+		mode_t mode = (mode_t)(e->mode & 0777);
+
+		if (type == CAS_TREE_S_IFCHR || type == CAS_TREE_S_IFBLK ||
+		    type == CAS_TREE_S_IFSOCK) {
+			fprintf(stderr, "%s: skipping %s '%s'\n", progname,
+			        type == CAS_TREE_S_IFSOCK ? "socket" : "device",
+			        path);
+			continue;
+		}
 
 		if (type == CAS_TREE_S_IFDIR) {
-			if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-				fprintf(stderr,
-				        "%s: cannot create '%s': %s\n",
+			if (mkdir(path, mode) != 0 && errno != EEXIST) {
+				fprintf(stderr, "%s: cannot create '%s': %s\n",
 				        progname, path, strerror(errno));
 				cas_tree_dir_free(&dir);
 				return 1;
 			}
-			if (export_tree_r(ct, e->hash, path) != 0) {
+			/* If something is already here it must be a real directory,
+			 * not a symlink that would redirect the recursion out of
+			 * destdir; replace anything else (H-060). */
+			struct stat st;
+
+			if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+				unlink(path);
+				if (mkdir(path, mode) != 0) {
+					fprintf(stderr, "%s: cannot create '%s': %s\n",
+					        progname, path, strerror(errno));
+					cas_tree_dir_free(&dir);
+					return 1;
+				}
+			}
+			if (export_tree_r(ct, e->hash, path, depth + 1) != 0) {
 				cas_tree_dir_free(&dir);
 				return 1;
 			}
-		} else {
+			continue;
+		}
+
+		/* A leaf (fifo, symlink or regular file).  Clear whatever is
+		 * already at this path first -- a symlink, a hard link to a file
+		 * outside destdir, or a FIFO left by an earlier run -- so the
+		 * create below cannot write through it or block on it
+		 * (H-060, H-061, H-063). */
+		unlink(path);
+
+		if (type == CAS_TREE_S_IFIFO) {
+			if (mkfifo(path, mode) != 0) {
+				fprintf(stderr, "%s: cannot create '%s': %s\n",
+				        progname, path, strerror(errno));
+				cas_tree_dir_free(&dir);
+				return 1;
+			}
+			continue;
+		}
+
+		if (type == CAS_TREE_S_IFLNK) {
 			struct cas_file cf;
+			char target[4096];
 
 			rc = cas_open(cas_tree_cas(ct), &cf, e->hash);
-			if (rc != CAS_OK) {
-				fprintf(stderr,
-				        "%s: cannot open blob '%s': %s\n",
-				        progname, e->hash,
-				        cas_strerror(rc));
+			if (rc != CAS_OK || cf.len == 0 ||
+			    cf.len >= sizeof(target)) {
+				fprintf(stderr, "%s: bad symlink '%s'\n",
+				        progname, path);
+				if (rc == CAS_OK)
+					cas_close(&cf);
 				cas_tree_dir_free(&dir);
 				return 1;
 			}
-
-			FILE *fp = fopen(path, "wb");
-
-			if (!fp) {
-				fprintf(stderr,
-				        "%s: cannot create '%s': %s\n",
-				        progname, path, strerror(errno));
-				cas_close(&cf);
-				cas_tree_dir_free(&dir);
-				return 1;
-			}
-			if (cf.len > 0)
-				fwrite(cf.data, 1, cf.len, fp);
-			fclose(fp);
+			memcpy(target, cf.data, cf.len);
+			target[cf.len] = '\0';
 			cas_close(&cf);
-			chmod(path, e->mode & 0777);
+
+			if (unsafe_symlink_target(target)) {
+				fprintf(stderr, "%s: refusing symlink '%s' -> '%s' "
+				        "(escapes destination)\n",
+				        progname, path, target);
+				cas_tree_dir_free(&dir);
+				return 1;
+			}
+			if (symlink(target, path) != 0) {
+				fprintf(stderr, "%s: cannot create '%s': %s\n",
+				        progname, path, strerror(errno));
+				cas_tree_dir_free(&dir);
+				return 1;
+			}
+			continue;
 		}
+
+		/* Regular file: create a fresh inode, never following a link and
+		 * never reusing an existing entry, so a raced or planted link
+		 * cannot redirect the write (H-060, H-061).  O_EXCL fails if
+		 * anything reappeared between the unlink and here.  The mode is
+		 * masked to 0777 and the process umask applies, so a stored mode
+		 * like 0777 does not export a world-writable file (H-062). */
+		struct cas_file cf;
+
+		rc = cas_open(cas_tree_cas(ct), &cf, e->hash);
+		if (rc != CAS_OK) {
+			fprintf(stderr, "%s: cannot open blob '%s': %s\n",
+			        progname, e->hash, cas_strerror(rc));
+			cas_tree_dir_free(&dir);
+			return 1;
+		}
+
+		int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+		              mode);
+
+		if (fd < 0) {
+			fprintf(stderr, "%s: cannot create '%s': %s\n",
+			        progname, path, strerror(errno));
+			cas_close(&cf);
+			cas_tree_dir_free(&dir);
+			return 1;
+		}
+		if (cf.len > 0 && export_write(fd, cf.data, cf.len) != 0) {
+			fprintf(stderr, "%s: write '%s': %s\n",
+			        progname, path, strerror(errno));
+			close(fd);
+			cas_close(&cf);
+			cas_tree_dir_free(&dir);
+			return 1;
+		}
+		close(fd);
+		cas_close(&cf);
 	}
 
 	cas_tree_dir_free(&dir);
@@ -674,7 +832,7 @@ cmd_export(struct cas_tree *ct, int argc, char **argv)
 		return 1;
 	}
 
-	return export_tree_r(ct, hash, argv[1]);
+	return export_tree_r(ct, hash, argv[1], 0);
 }
 
 /****************************************************************
@@ -1015,7 +1173,9 @@ cmd_pack(struct cas_tree *ct, int argc, char **argv)
 
 	if (prune) {
 		uint64_t removed = 0;
-		int prc = cas_pack_reclaim(store, path, &removed);
+		int prc = cas_pack_reclaim_verified(store, path,
+		                                    cas_tree_check_object,
+		                                    &removed);
 
 		if (prc != CAS_OK) {
 			fprintf(stderr, "%s: prune failed: %s\n",

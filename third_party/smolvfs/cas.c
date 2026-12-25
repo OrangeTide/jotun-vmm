@@ -28,6 +28,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -369,8 +370,11 @@ to_hex(const uint8_t *bin, size_t len, char *out)
 }
 
 /** Validate hex hash string format.
- *  Checks that hash is exactly CAS_HASH_HEX characters of valid hex.
- *  Returns nonzero if valid, 0 if invalid.
+ *  Checks that hash is exactly CAS_HASH_HEX characters of lowercase hex.
+ *  Lowercase only, because that is the one form to_hex ever emits: an
+ *  uppercase address would be stored in a bucket cas_foreach (which reads
+ *  only lowercase buckets) never lists, hiding the object from fsck and gc
+ *  (H-009).  Returns nonzero if valid, 0 if invalid.
  */
 static int
 valid_hash(const char *hash)
@@ -381,8 +385,7 @@ valid_hash(const char *hash)
         char c = hash[i];
 
         if (!((c >= '0' && c <= '9') ||
-              (c >= 'a' && c <= 'f') ||
-              (c >= 'A' && c <= 'F')))
+              (c >= 'a' && c <= 'f')))
             return 0;
     }
     return 1;
@@ -395,7 +398,8 @@ valid_hash(const char *hash)
 struct cas {
     char *basedir;
     struct cas_pack *pack;
-    int lock_fd;  /* exclusive lock on depot directory */
+    int lock_fd;  /* depot lock (flock): shared for read-only, else exclusive */
+    int readonly; /* opened with cas_new_ro; rejects writes and removes */
 };
 
 /** Validate basedir to prevent path traversal attacks.
@@ -469,7 +473,7 @@ build_dir(const struct cas *store, const char *hash,
  ****************************************************************/
 
 /** Acquire a lock on the depot.
- *  Opens .lock file in basedir and locks it with fcntl. A read-only store
+ *  Opens .lock file in basedir and locks it with flock. A read-only store
  *  takes a shared lock so several readers can serve the same depot at once
  *  (process-per-session hosting relies on this); a writable store takes an
  *  exclusive lock, which waits for the readers to drain.
@@ -485,21 +489,27 @@ cas_lock_depot(const char *basedir, int readonly)
     if (n < 0 || (size_t)n >= sizeof(lockpath))
         return -1;
 
-    /* O_RDWR so the fd is valid for F_RDLCK (which needs read access) and
-     * F_WRLCK alike. */
-    int fd = open(lockpath, O_RDWR | O_CREAT, 0644);
+    /* A writable store opens O_RDWR | O_CREAT and creates the lock file as
+     * part of making the depot.  A read-only store opens O_RDONLY, so it can
+     * lock a depot on read-only media or one it has no write access to, and
+     * does not create a missing depot.  flock accepts either fd.  O_CLOEXEC
+     * so an exec'd helper does not inherit the depot lock fd (H-019). */
+    int fd = open(lockpath,
+                  (readonly ? O_RDONLY : (O_RDWR | O_CREAT)) | O_CLOEXEC,
+                  0644);
 
     if (fd < 0)
         return -1;
 
-    struct flock lock = {
-        .l_type = readonly ? F_RDLCK : F_WRLCK,
-        .l_whence = SEEK_SET,
-        .l_start = 0,
-        .l_len = 0,            /* lock entire file */
-    };
-
-    if (fcntl(fd, F_SETLKW, &lock) < 0) {
+    /* flock, not an fcntl record lock, so the lock lives on the open file
+     * description rather than on the process.  Two handles in one process
+     * each open .lock separately, so a second writer conflicts with the
+     * first (not silently re-acquiring it), and closing one read-only
+     * handle's fd releases only that handle's shared lock, leaving the
+     * others held until they drain -- which is what cas_new_ro promises.
+     * A reader takes LOCK_SH (shared, several at once); a writer takes
+     * LOCK_EX and blocks until every shared and exclusive holder is gone. */
+    if (flock(fd, readonly ? LOCK_SH : LOCK_EX) < 0) {
         CAS_LOG(CAS_LOG_ERR_LOCK_FAILED, NULL);
         close(fd);
         return -1;
@@ -532,6 +542,7 @@ cas_new_mode(const char *basedir, int readonly)
 
     if (!store)
         return NULL;
+    store->readonly = readonly;
     store->basedir = strdup(basedir ? basedir : "depot");
     if (!store->basedir) {
         free(store);
@@ -546,8 +557,11 @@ cas_new_mode(const char *basedir, int readonly)
 
     /* The lock file lives inside the depot, so the depot directory must
      * exist before we can create it.  Historically the depot was made
-     * lazily on first write; the depot-wide lock now forces it here. */
-    mkdir(store->basedir, 0755);
+     * lazily on first write; the depot-wide lock now forces it here.  A
+     * read-only store never creates the depot: it locks an existing one or
+     * fails. */
+    if (!readonly)
+        mkdir(store->basedir, 0755);
 
     store->lock_fd = cas_lock_depot(store->basedir, readonly);
     if (store->lock_fd < 0) {
@@ -640,6 +654,21 @@ write_full(int fd, const void *data, size_t len)
 }
 
 /*
+ * Mark a descriptor close-on-exec.  mkstemp has no flags argument, so a temp
+ * fd is made close-on-exec after the fact; an exec between the two is not a
+ * concern here because the store is driven single-threaded (H-019).  Best
+ * effort: a failure leaves the fd inheritable but does not fail the write.
+ */
+static void
+set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD);
+
+    if (flags >= 0)
+        fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+/*
  * fsync a directory so a rename or unlink of an entry within it is made
  * durable. The object data is fsynced before the rename, but the rename
  * itself only reaches disk once the directory is fsynced. Without this a
@@ -651,7 +680,7 @@ write_full(int fd, const void *data, size_t len)
 static void
 fsync_dir(const char *dirpath)
 {
-    int fd = open(dirpath, O_RDONLY | O_DIRECTORY);
+    int fd = open(dirpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
     if (fd < 0)
         return;
@@ -672,6 +701,17 @@ format_header(char *buf, size_t bufsz, const char *type, size_t len)
     size_t typelen = strlen(type);
     if (typelen > CAS_TYPE_MAX)
         return -1;
+
+    /* parse_header ends the type at the first space and then needs digits,
+     * so a type with a space (or any non-printable byte) formats a header
+     * that cannot be read back.  Reject it here instead of storing an
+     * object that no read will ever return. */
+    for (size_t i = 0; i < typelen; i++) {
+        unsigned char c = (unsigned char)type[i];
+
+        if (c <= ' ' || c > '~')
+            return -1;
+    }
 
     int n = snprintf(buf, bufsz, "%s %zu", type, len);
 
@@ -816,7 +856,11 @@ cas_open_object(struct cas *store, struct cas_file *cf,
     if (build_path(store, hash, path, sizeof(path)) != CAS_OK)
         return CAS_ERR;
 
-    int fd = open(path, O_RDONLY);
+    /* O_NONBLOCK so opening a FIFO planted at an object path returns at once
+     * instead of blocking forever; the S_ISREG check below then rejects it.
+     * O_NONBLOCK is a no-op for the regular file this should be (H-013).
+     * O_CLOEXEC so an exec'd helper does not inherit the fd (H-019). */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 
     if (fd < 0)
         return CAS_ENOTFOUND;
@@ -826,6 +870,13 @@ cas_open_object(struct cas *store, struct cas_file *cf,
     if (fstat(fd, &sb) != 0) {
         close(fd);
         return CAS_EIO;
+    }
+
+    /* Only a regular file is a valid object; a FIFO, device, directory or
+     * socket at this path is rejected rather than read (H-013). */
+    if (!S_ISREG(sb.st_mode)) {
+        close(fd);
+        return CAS_ERR;
     }
 
     /* Validate file size before casting and mmapping.
@@ -931,7 +982,10 @@ cas_open_loose_raw(struct cas *store, struct cas_file *cf,
     if (build_path(store, hash, path, sizeof(path)) != CAS_OK)
         return CAS_ERR;
 
-    int fd = open(path, O_RDONLY);
+    /* O_NONBLOCK so a FIFO at the object path cannot block the open; the
+     * S_ISREG check below rejects anything that is not a regular file
+     * (H-013).  O_CLOEXEC so an exec'd helper does not inherit it (H-019). */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 
     if (fd < 0)
         return CAS_ENOTFOUND;
@@ -941,6 +995,11 @@ cas_open_loose_raw(struct cas *store, struct cas_file *cf,
     if (fstat(fd, &sb) != 0) {
         close(fd);
         return CAS_EIO;
+    }
+
+    if (!S_ISREG(sb.st_mode)) {
+        close(fd);
+        return CAS_ERR;
     }
 
     /* Validate file size before casting and mmapping.
@@ -970,6 +1029,19 @@ cas_open_loose_raw(struct cas *store, struct cas_file *cf,
 
     if (memcmp(tr->magic, magic_v1, CAS_PACK_MAGIC_LEN) != 0 &&
         memcmp(tr->magic, magic_v2, CAS_PACK_MAGIC_LEN) != 0) {
+        munmap(ptr, filesz);
+        return CAS_ERR;
+    }
+
+    /* The magic alone does not make the trailer well-formed.  cas.h promises
+     * CAS_ERR on a malformed trailer, and callers that roll a loose object
+     * into a pack copy its header verbatim, so reject a header parse_header
+     * cannot read rather than carry garbage forward. */
+    char lr_type[CAS_TYPE_MAX + 1];
+    size_t lr_content_len;
+
+    if (parse_header(tr->header, CAS_PACK_HEADER_LEN,
+                     lr_type, sizeof(lr_type), &lr_content_len) != CAS_OK) {
         munmap(ptr, filesz);
         return CAS_ERR;
     }
@@ -1022,6 +1094,15 @@ int
 cas_put_object(struct cas *store, const char *type,
                const void *data, size_t len, char *hash_out)
 {
+    if (store->readonly)
+        return CAS_ERR;
+
+    /* The read path refuses a loose-object file larger than 1 GiB, and the
+     * stored file is the plaintext plus a 64-byte trailer, so refuse a
+     * plaintext that would not read back rather than store it (H-011). */
+    if (len > ((size_t)1 << 30) - CAS_PACK_BLOCK)
+        return CAS_ERR;
+
     char hdr[CAS_HEADER_MAX];
     int hdrlen = format_header(hdr, sizeof(hdr), type, len);
 
@@ -1056,7 +1137,7 @@ cas_put_object(struct cas *store, const char *type,
     }
 
     mkdir(store->basedir, 0755);
-    mkdir(dir, 0755);
+    int new_bucket = mkdir(dir, 0755) == 0;
 
     /* Check that temp filename fits in buffer before mkstemp. */
     if (snprintf(tmp, sizeof(tmp), "%s/.cas.XXXXXX", dir) >=
@@ -1067,6 +1148,8 @@ cas_put_object(struct cas *store, const char *type,
 
     if (fd < 0)
         return CAS_EIO;
+
+    set_cloexec(fd);
 
     CAS_LOG(CAS_LOG_PUT_TEMP_CREATE, NULL);
 
@@ -1126,6 +1209,13 @@ cas_put_object(struct cas *store, const char *type,
     }
 
     fsync_dir(dir);
+    /* A newly created bucket's entry in the parent directory is not durable
+     * until the parent is fsynced too, so a power loss could lose a bucket
+     * (and its object) the put already reported stored (H-012).  A dedup hit
+     * returned earlier without a sync, which is correct: the object it found
+     * was made durable by the put that first stored it. */
+    if (new_bucket)
+        fsync_dir(store->basedir);
 
     memcpy(hash_out, hash, CAS_HASH_HEX + 1);
     return CAS_OK;
@@ -1136,7 +1226,13 @@ cas_put_object_at(struct cas *store, const char *type,
                   const void *data, size_t len,
                   const char *hash)
 {
+    if (store->readonly)
+        return CAS_ERR;
     if (!valid_hash(hash))
+        return CAS_ERR;
+    /* Match the read path's 1 GiB loose-file ceiling (plaintext + 64-byte
+     * trailer), so a raw object written here can be read back (H-011). */
+    if (len > ((size_t)1 << 30) - CAS_PACK_BLOCK)
         return CAS_ERR;
 
     char hdr[CAS_HEADER_MAX];
@@ -1159,7 +1255,7 @@ cas_put_object_at(struct cas *store, const char *type,
         return CAS_OK;
 
     mkdir(store->basedir, 0755);
-    mkdir(dir, 0755);
+    int new_bucket = mkdir(dir, 0755) == 0;
 
     /* Check that temp filename fits in buffer before mkstemp. */
     if (snprintf(tmp, sizeof(tmp), "%s/.cas.XXXXXX", dir) >=
@@ -1170,6 +1266,8 @@ cas_put_object_at(struct cas *store, const char *type,
 
     if (fd < 0)
         return CAS_EIO;
+
+    set_cloexec(fd);
 
     int rc;
 
@@ -1215,6 +1313,9 @@ cas_put_object_at(struct cas *store, const char *type,
     }
 
     fsync_dir(dir);
+    /* Make a newly created bucket durable in its parent too (H-012). */
+    if (new_bucket)
+        fsync_dir(store->basedir);
 
     return CAS_OK;
 }
@@ -1224,7 +1325,16 @@ cas_put_precompressed(struct cas *store, const char *type, int codec,
                       const void *payload, size_t payload_len,
                       size_t plaintext_len, const char *hash)
 {
+    if (store->readonly)
+        return CAS_ERR;
     if (!valid_hash(hash) || codec < 0 || codec > 255)
+        return CAS_ERR;
+
+    /* Refuse a plaintext length (or inflation ratio) the decode path would
+     * reject, so a compressed object written here can be read back (H-011).
+     * payload_len is nonzero for any real stored payload. */
+    if (plaintext_len > CAS_CODEC_MAX_PLAINTEXT ||
+        (payload_len > 0 && plaintext_len / payload_len > CAS_CODEC_MAX_RATIO))
         return CAS_ERR;
 
     /* an uncompressed payload must match the plaintext length */
@@ -1251,7 +1361,7 @@ cas_put_precompressed(struct cas *store, const char *type, int codec,
         return CAS_OK;
 
     mkdir(store->basedir, 0755);
-    mkdir(dir, 0755);
+    int new_bucket = mkdir(dir, 0755) == 0;
 
     /* Check that temp filename fits in buffer before mkstemp. */
     if (snprintf(tmp, sizeof(tmp), "%s/.cas.XXXXXX", dir) >=
@@ -1262,6 +1372,8 @@ cas_put_precompressed(struct cas *store, const char *type, int codec,
 
     if (fd < 0)
         return CAS_EIO;
+
+    set_cloexec(fd);
 
     /* data region: [ codec tag(1) | payload ] */
     unsigned char cb = (unsigned char)codec;
@@ -1308,6 +1420,9 @@ cas_put_precompressed(struct cas *store, const char *type, int codec,
     }
 
     fsync_dir(dir);
+    /* Make a newly created bucket durable in its parent too (H-012). */
+    if (new_bucket)
+        fsync_dir(store->basedir);
 
     return CAS_OK;
 }
@@ -1335,6 +1450,7 @@ cas_put_object_z(struct cas *store, const char *type, int codec,
      */
     if (cas__compress_cfg.enabled && codec != CAS_CODEC_NONE &&
         len >= cas__compress_cfg.min_size &&
+        len <= CAS_CODEC_MAX_PLAINTEXT &&
         cas_codec_can_encode(codec)) {
         unsigned char *buf = malloc(len);
 
@@ -1410,6 +1526,7 @@ cas_foreach(struct cas *store, cas_foreach_fn fn, void *ctx)
     }
 
     struct dirent *bucket;
+    int skipped = 0;
 
     while ((bucket = readdir(top)) != NULL) {
         if (strlen(bucket->d_name) != 2)
@@ -1422,13 +1539,20 @@ cas_foreach(struct cas *store, cas_foreach_fn fn, void *ctx)
 
         if (snprintf(subpath, sizeof(subpath), "%s/%s",
                      store->basedir, bucket->d_name) >=
-            (int)sizeof(subpath))
+            (int)sizeof(subpath)) {
+            skipped = 1;
             continue;
+        }
 
         DIR *sub = opendir(subpath);
 
-        if (!sub)
+        if (!sub) {
+            /* A bucket we cannot read is not a bucket with nothing in it.
+             * Record it so the caller (fsck especially) cannot mistake a
+             * partial scan for a clean one. */
+            skipped = 1;
             continue;
+        }
 
         struct dirent *ent;
 
@@ -1446,7 +1570,7 @@ cas_foreach(struct cas *store, cas_foreach_fn fn, void *ctx)
         closedir(sub);
     }
     closedir(top);
-    return CAS_OK;
+    return skipped ? CAS_EIO : CAS_OK;
 }
 
 /****************************************************************
@@ -1565,6 +1689,91 @@ cas_fsck_object(struct cas *store, const char *hash)
     return strcmp(actual, hash) == 0 ? CAS_FSCK_OK : CAS_FSCK_CORRUPT;
 }
 
+int
+cas_check_loose_buffer(const char *hash, const void *buf, size_t len,
+                       char *type_out, size_t type_sz,
+                       const unsigned char **plain_out, size_t *plain_len_out,
+                       unsigned char **owned_out)
+{
+    if (plain_out)
+        *plain_out = NULL;
+    if (plain_len_out)
+        *plain_len_out = 0;
+    if (owned_out)
+        *owned_out = NULL;
+
+    if (!valid_hash(hash))
+        return CAS_FSCK_BADNAME;
+    if (!buf || len < CAS_PACK_BLOCK)
+        return CAS_FSCK_CORRUPT;
+
+    const unsigned char *bytes = buf;
+    const struct cas_pack_trailer *tr =
+        (const struct cas_pack_trailer *)(bytes + len - CAS_PACK_BLOCK);
+
+    static const unsigned char magic_v1[] = CAS_PACK_TRAILER_MAGIC;
+    static const unsigned char magic_v2[] = CAS_PACK_TRAILER_MAGIC_V2;
+    int framed;
+
+    if (memcmp(tr->magic, magic_v2, CAS_PACK_MAGIC_LEN) == 0)
+        framed = 1;
+    else if (memcmp(tr->magic, magic_v1, CAS_PACK_MAGIC_LEN) == 0)
+        framed = 0;
+    else
+        return CAS_FSCK_CORRUPT;
+
+    char type[CAS_TYPE_MAX + 1];
+    size_t content_len;
+
+    if (parse_header(tr->header, CAS_PACK_HEADER_LEN,
+                     type, sizeof(type), &content_len) != CAS_OK)
+        return CAS_FSCK_CORRUPT;
+
+    if (type_out && type_sz) {
+        if (strlen(type) + 1 > type_sz)
+            return CAS_FSCK_CORRUPT;
+        memcpy(type_out, type, strlen(type) + 1);
+    }
+
+    const unsigned char *data;
+    size_t dlen;
+    unsigned char *owned = NULL;
+    int rc = cas_codec_region_decode(bytes, len - CAS_PACK_BLOCK, framed,
+                                     content_len, &data, &dlen, &owned);
+
+    if (rc == CAS_ETYPE)
+        return CAS_FSCK_NOCODEC;
+    if (rc == CAS_ENOMEM)
+        return CAS_FSCK_IOERR;
+    if (rc != CAS_OK)
+        return CAS_FSCK_CORRUPT;
+
+    /* An htree is addressed by its canonical text form, not its own bytes,
+     * so the object layer cannot finish the verdict; the decoded binary is
+     * handed back for cas_tree_check_buffer to verify. */
+    int verdict;
+
+    if (cas_type_is_reencoded(type)) {
+        verdict = CAS_FSCK_REENCODED;
+    } else {
+        unsigned char digest[CAS_HASH_LEN] = {0};
+        char actual[CAS_HASH_HEX + 1];
+
+        cas_digest_object(type, data, dlen, digest);
+        to_hex(digest, CAS_HASH_LEN, actual);
+        verdict = strcmp(actual, hash) == 0 ? CAS_FSCK_OK : CAS_FSCK_CORRUPT;
+    }
+
+    if (plain_out && plain_len_out && owned_out) {
+        *plain_out = data;
+        *plain_len_out = dlen;
+        *owned_out = owned;   /* ownership passes to the caller */
+    } else {
+        free(owned);
+    }
+    return verdict;
+}
+
 struct cas_fsck_ctx {
     struct cas *store;
     cas_fsck_fn fn;
@@ -1598,7 +1807,11 @@ cas_fsck(struct cas *store, cas_fsck_fn fn, void *ctx)
         .errors = 0,
     };
 
-    cas_foreach(store, fsck_visitor, &fc);
+    /* A scan that could not read part of the depot must not report a clean
+     * bill of health.  cas_foreach returns non-OK when a bucket was skipped
+     * or the top-level directory could not be opened. */
+    if (cas_foreach(store, fsck_visitor, &fc) != CAS_OK)
+        return CAS_ERR;
     return fc.errors ? CAS_ERR : CAS_OK;
 }
 
@@ -1611,6 +1824,8 @@ cas_remove(struct cas *store, const char *hash)
 {
     char path[CAS_PATH_MAX];
 
+    if (store->readonly)
+        return CAS_ERR;
     if (!valid_hash(hash))
         return CAS_ERR;
     if (build_path(store, hash, path, sizeof(path)) != CAS_OK)

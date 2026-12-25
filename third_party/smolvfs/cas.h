@@ -256,9 +256,15 @@ cas_put_object_z(struct cas *store, const char *type, int codec,
  *  and what the address is derived from.  The caller supplies the
  *  canonical hash, which is not recomputed or verified here.
  *
- *  This is the ingest path for pre-compressed downloads: the blob
- *  stays small over the wire and on disk, and the client does no
- *  compression work.  Reads transparently decode it, provided a
+ *  This is an unchecked primitive, the compressed-payload counterpart
+ *  of cas_put_object_at: it writes the payload at whatever address the
+ *  caller names and verifies nothing, so only a caller that has already
+ *  established the bytes decode to that address may use it.  It is not an
+ *  admission point.  Anything from a peer, an origin, or a user must be
+ *  verified first -- cas_check_loose_buffer checks a fetched loose-object
+ *  file in memory, and cas_tree_put_checked is the trust boundary for a
+ *  decoded object -- so that nothing external is stored before it passes
+ *  (ATOLL A4.0).  A read decodes the payload transparently, provided a
  *  decoder for codec is registered.
  *
  *  Returns CAS_OK on success (or if the object already exists),
@@ -360,6 +366,32 @@ cas_fsck(struct cas *store, cas_fsck_fn fn, void *ctx);
 /** Check integrity of a single object by hash. */
 int
 cas_fsck_object(struct cas *store, const char *hash);
+
+/** Verify a loose-object file held in memory against the address it
+ *  claims, without storing it anywhere.  buf points at the on-disk
+ *  loose-object bytes (the data region followed by the 64-byte trailer)
+ *  and len is their length; hash is the content address the bytes should
+ *  hash to.  Returns the same verdicts as cas_fsck_object: CAS_FSCK_OK if
+ *  the decoded plaintext hashes to hash, CAS_FSCK_REENCODED for an htree
+ *  (whose address is over its canonical text, so the tree layer must
+ *  finish the check by passing the returned plaintext to
+ *  cas_tree_check_object), CAS_FSCK_NOCODEC if the
+ *  object is compressed with a codec not compiled in, CAS_FSCK_CORRUPT for
+ *  malformed bytes or a mismatch, or CAS_FSCK_BADNAME for a bad hash.
+ *
+ *  This is the admission check a downloader runs on a peer's bytes before
+ *  they are placed at their content address, so nothing unverified is ever
+ *  stored (ATOLL A4.0).  When type_out is non-NULL the object type is
+ *  copied into it.  When plain_out, plain_len_out and owned_out are all
+ *  non-NULL the decoded plaintext is returned through them and ownership of
+ *  *owned_out passes to the caller, who must free it (it may be NULL when
+ *  the plaintext points into buf); pass NULL for all three to discard it.
+ */
+int
+cas_check_loose_buffer(const char *hash, const void *buf, size_t len,
+                       char *type_out, size_t type_sz,
+                       const unsigned char **plain_out, size_t *plain_len_out,
+                       unsigned char **owned_out);
 
 /** Delete a single object by hash. */
 int

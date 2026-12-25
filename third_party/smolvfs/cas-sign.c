@@ -21,7 +21,19 @@
  */
 
 #if defined(CAS_SIGN_USER)
-/* Supplied by the application; the declarations come with it. */
+/* The application supplies a backend as
+ *     #define CAS_SIGN_USER(X) X(sign_fn, check_fn)
+ * and declares sign_fn and check_fn itself.  Pull the two names out of that
+ * X-macro into the SIGN_BACKEND_* slots the rest of this file dispatches
+ * through.  Without this step the branch defined no backend macros, so
+ * cas_sign_available stayed 0 and every sign and check failed ENOBACKEND
+ * even though a backend had been supplied.  The user form carries no
+ * key-pair generator, so cas_sign_key_pair reports CAS_SIGN_ENOBACKEND
+ * while signing and checking work. */
+#define SIGN_USER_PICK_SIGN(signfn, checkfn)   signfn
+#define SIGN_USER_PICK_CHECK(signfn, checkfn)  checkfn
+#define SIGN_BACKEND_SIGN   CAS_SIGN_USER(SIGN_USER_PICK_SIGN)
+#define SIGN_BACKEND_CHECK  CAS_SIGN_USER(SIGN_USER_PICK_CHECK)
 #elif defined(CAS_WITH_MONOCYPHER)
 int cas_sign_eddsa_sign(unsigned char sig[CAS_SIGN_SIG_LEN],
                         const unsigned char sk[CAS_SIGN_SECKEY_LEN],
@@ -225,6 +237,24 @@ cas_vrec_decode(const unsigned char *buf, size_t len,
 }
 
 int
+cas_vrec_refs(const unsigned char *buf, size_t len,
+              char root_out[CAS_HASH_HEX + 1],
+              char prev_out[CAS_HASH_HEX + 1])
+{
+    if (!buf || !root_out || !prev_out || len != CAS_VREC_LEN)
+        return CAS_SIGN_EBADFORM;
+    if (memcmp(buf + VREC_OFF_MAGIC, VREC_MAGIC, VREC_MAGIC_LEN) != 0)
+        return CAS_SIGN_EBADFORM;
+
+    cas_hex_encode(buf + VREC_OFF_ROOT, CAS_HASH_LEN, root_out);
+    if (memcmp(buf + VREC_OFF_PREV, vrec_zero, CAS_HASH_LEN) == 0)
+        prev_out[0] = '\0';
+    else
+        cas_hex_encode(buf + VREC_OFF_PREV, CAS_HASH_LEN, prev_out);
+    return CAS_OK;
+}
+
+int
 cas_vrec_address(const unsigned char rec[CAS_VREC_LEN], char *hash_out)
 {
     if (!rec || !hash_out)
@@ -403,7 +433,7 @@ cas_sign_key_generate(const char *path,
     /* O_EXCL so an existing key is never replaced by accident, and 0600
      * from the start rather than chmod afterwards, which would leave a
      * window where the seed sat on disk readable. */
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 
     if (fd < 0) {
         int err = errno == EEXIST ? CAS_SIGN_EKEYEXISTS : CAS_EIO;

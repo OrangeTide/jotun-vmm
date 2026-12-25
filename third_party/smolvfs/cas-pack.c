@@ -134,7 +134,7 @@ parse_header(const char *hdr, size_t hdrsz,
 static void
 fsync_dir(const char *dir)
 {
-	int fd = open(dir, O_RDONLY | O_DIRECTORY);
+	int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
 	if (fd < 0)
 		return;
@@ -172,7 +172,8 @@ fsync_parent_dir(const char *path)
 struct cas_pack *
 cas_pack_open(const char *path)
 {
-	int fd = open(path, O_RDONLY);
+	/* O_CLOEXEC so an exec'd helper does not inherit the pack fd (H-019). */
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
 
 	if (fd < 0)
 		return NULL;
@@ -209,6 +210,17 @@ cas_pack_open(const char *path)
 	}
 
 	uint64_t count = load_le64(ft + PACK_FT_COUNT);
+
+	/* Bound count from the untrusted footer before it drives any size
+	 * arithmetic.  count * CAS_PACK_BLOCK, or the + CAS_PACK_BLOCK below,
+	 * can wrap size_t, and a wrapped-small tail_size would slip past the
+	 * "tail_size > filesz" guard and index out of the mapping.  A pack
+	 * cannot name more objects than its file has 64-byte slots for. */
+	if (count > (filesz - CAS_PACK_BLOCK) / CAS_PACK_BLOCK) {
+		munmap(map, filesz);
+		return NULL;
+	}
+
 	size_t index_size = (size_t)count * CAS_PACK_BLOCK;
 	size_t tail_size = index_size + CAS_PACK_BLOCK;
 
@@ -297,12 +309,29 @@ pack_raw_region(struct cas_pack *pack, const unsigned char *bin_hash,
 
 	uint64_t trailer_off = load_le64(e + PACK_IDX_OFFSET);
 
-	if (trailer_off + CAS_PACK_BLOCK > pack->maplen)
+	/* Written as a subtraction, not trailer_off + CAS_PACK_BLOCK > maplen:
+	 * trailer_off is an untrusted 64-bit index value, and the addition
+	 * wraps for one near 2^64, passing the guard and pointing outside the
+	 * mapping.  maplen >= CAS_PACK_BLOCK always (cas_pack_open requires it),
+	 * so the subtraction does not underflow. */
+	if (trailer_off > pack->maplen - CAS_PACK_BLOCK)
 		return CAS_ERR;
 
 	const struct cas_pack_trailer *ptr =
 		(const struct cas_pack_trailer *)
 		((const char *)pack->map + trailer_off);
+
+	/* Reject a trailer whose magic is neither v1 nor v2 before copying it
+	 * forward.  pack_create carries this trailer verbatim into the new pack,
+	 * where cas_pack_lookup checks the magic and would then reject the object
+	 * permanently; failing here instead keeps a corrupt trailer from being
+	 * propagated into a freshly written pack (H-027). */
+	static const unsigned char magic_v1[] = CAS_PACK_TRAILER_MAGIC;
+	static const unsigned char magic_v2[] = CAS_PACK_TRAILER_MAGIC_V2;
+
+	if (memcmp(ptr->magic, magic_v1, CAS_PACK_MAGIC_LEN) != 0 &&
+	    memcmp(ptr->magic, magic_v2, CAS_PACK_MAGIC_LEN) != 0)
+		return CAS_ERR;
 
 	char type[CAS_TYPE_MAX + 1];
 	size_t content_len;
@@ -347,7 +376,7 @@ cas_pack_lookup(struct cas_pack *pack, struct cas_file *cf,
 
 	uint64_t trailer_off = load_le64(e + PACK_IDX_OFFSET);
 
-	if (trailer_off + CAS_PACK_BLOCK > pack->maplen)
+	if (trailer_off > pack->maplen - CAS_PACK_BLOCK)
 		return CAS_ERR;
 
 	const struct cas_pack_trailer *tr =
@@ -470,7 +499,7 @@ cas_pack_fsck(struct cas_pack *pack, cas_fsck_fn fn, void *ctx)
 
 		uint64_t trailer_off = load_le64(e + PACK_IDX_OFFSET);
 
-		if (trailer_off + CAS_PACK_BLOCK > pack->maplen) {
+		if (trailer_off > pack->maplen - CAS_PACK_BLOCK) {
 			status = CAS_FSCK_IOERR;
 			goto report;
 		}
@@ -811,6 +840,13 @@ pack_create(struct cas *store, const char *path, int policy, int codec,
 		return CAS_EIO;
 	}
 
+	/* mkstemp has no flags argument; mark the temp fd close-on-exec so an
+	 * exec'd helper does not inherit it (H-019).  Best effort. */
+	int fdflags = fcntl(fd, F_GETFD);
+
+	if (fdflags >= 0)
+		fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
+
 	struct cas_pack_index_entry *index =
 		calloc((size_t)hl.count, sizeof(*index));
 
@@ -1052,7 +1088,7 @@ cas_pack_create_filtered(struct cas *store, const char *path, int policy,
  * a successful decode from the checksum-validated pack is the check.
  * Returns nonzero if the loose copy may be reclaimed. */
 static int
-reclaimable(struct cas_pack *pack, const char *hex)
+reclaimable(struct cas_pack *pack, const char *hex, cas_pack_verify_fn verify)
 {
 	struct cas_file cf;
 	char type[CAS_TYPE_MAX + 1];
@@ -1063,20 +1099,29 @@ reclaimable(struct cas_pack *pack, const char *hex)
 	int ok;
 
 	if (cas_type_is_reencoded(type)) {
-		ok = 1;
+		/* An htree is addressed by its canonical text form, not by its
+		 * own bytes, and the pack data region carries no checksum of its
+		 * own, so a successful decode does not prove the pack copy is
+		 * intact: a flipped byte could still decode.  When the caller
+		 * supplies a verifier (the tree layer's cas_tree_check_object),
+		 * use it to confirm the pack copy re-derives its address before
+		 * the loose copy -- possibly the only good one -- is removed
+		 * (H-024).  With no verifier this stays a decode-only check. */
+		ok = verify ? verify(type, cf.data, cf.len, hex) == CAS_OK : 1;
 	} else {
-		char verify[CAS_HASH_HEX + 1];
+		char computed[CAS_HASH_HEX + 1];
 
-		ok = cas_hash_object(type, cf.data, cf.len, verify) == CAS_OK &&
-		     memcmp(verify, hex, CAS_HASH_HEX) == 0;
+		ok = cas_hash_object(type, cf.data, cf.len, computed) == CAS_OK &&
+		     memcmp(computed, hex, CAS_HASH_HEX) == 0;
 	}
 
 	cas_close(&cf);
 	return ok;
 }
 
-int
-cas_pack_reclaim(struct cas *store, const char *path, uint64_t *removed_out)
+static int
+pack_reclaim(struct cas *store, const char *path, cas_pack_verify_fn verify,
+             uint64_t *removed_out)
 {
 	/* Open the pack fresh: this is the authoritative committed state,
 	 * independent of any pack handle the store opened earlier.  Without a
@@ -1111,7 +1156,7 @@ cas_pack_reclaim(struct cas *store, const char *path, uint64_t *removed_out)
 
 		cas_hex_encode(hl.hashes[i], CAS_HASH_LEN, hex);
 
-		if (!reclaimable(pack, hex))
+		if (!reclaimable(pack, hex, verify))
 			continue;
 
 		if (cas_remove(store, hex) == CAS_OK) {
@@ -1141,4 +1186,17 @@ cas_pack_reclaim(struct cas *store, const char *path, uint64_t *removed_out)
 	if (removed_out)
 		*removed_out = removed;
 	return CAS_OK;
+}
+
+int
+cas_pack_reclaim(struct cas *store, const char *path, uint64_t *removed_out)
+{
+	return pack_reclaim(store, path, NULL, removed_out);
+}
+
+int
+cas_pack_reclaim_verified(struct cas *store, const char *path,
+                          cas_pack_verify_fn verify, uint64_t *removed_out)
+{
+	return pack_reclaim(store, path, verify, removed_out);
 }

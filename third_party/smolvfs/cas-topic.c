@@ -102,8 +102,15 @@ cas_topic_head(struct cas_tree *ct, const char *refname,
      * verification is cheap.  It is defence in depth, not distrust of
      * the depot, and it does not replace what fsck answers. */
     rc = load_record(ct, addr, out);
-    if (rc != CAS_OK)
-        return rc;
+    if (rc != CAS_OK) {
+        /* The ref exists and names a head, but its record object is missing
+         * or unreadable.  That is not the "no ref yet" state the contract
+         * maps to CAS_ENOTFOUND: returning ENOTFOUND here would let
+         * cas_topic_publish treat the topic as empty and accept an older
+         * record, rolling the topic back past the succession check (H-051).
+         * Report it as an error distinct from the no-ref case. */
+        return rc == CAS_ENOTFOUND ? CAS_ERR : rc;
+    }
 
     if (addr_out)
         memcpy(addr_out, addr, CAS_HASH_HEX + 1);
@@ -128,6 +135,14 @@ cas_topic_publish(struct cas_tree *ct, const char *refname,
     char cur_addr[CAS_HASH_HEX + 1];
     int have_cur = 0;
 
+    /* Read the head, check succession, and move the ref without a
+     * compare-and-swap on the ref.  That is safe because a writable store
+     * holds the depot lock exclusively for its whole lifetime (flock
+     * LOCK_EX, per open file description), so no second writer -- in this
+     * process or another -- can publish between this read and the commit
+     * below.  A reader (cas_new_ro, LOCK_SH) cannot publish at all.  The
+     * read-then-commit is therefore atomic against other publishers, and an
+     * expected-old value on the ref would add nothing (H-052). */
     rc = cas_topic_head(ct, refname, &cur, cur_addr);
     if (rc == CAS_OK)
         have_cur = 1;

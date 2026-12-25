@@ -23,10 +23,29 @@
 int
 cas_deflate_decode(const void *in, size_t inlen, void *out, size_t outlen)
 {
-    size_t n = tinfl_decompress_mem_to_mem(out, outlen, in, inlen,
-                                           TINFL_FLAG_PARSE_ZLIB_HEADER);
+    /* tinfl_decompress_mem_to_mem reports only the output count, so it
+     * silently ignores trailing input bytes past the end of the stream.
+     * Decode through the streaming entry point instead, which also reports
+     * how much input was consumed, and require the whole payload to be
+     * consumed: a padded payload would otherwise slip past the caller's
+     * inflation-ratio cap while a tiny effective stream expands to the full
+     * declared plaintext (H-045). */
+    tinfl_decompressor *decomp = tinfl_decompressor_alloc();
 
-    if (n == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED || n != outlen)
+    if (!decomp)
+        return CAS_ERR;
+
+    size_t in_bytes = inlen;
+    size_t out_bytes = outlen;
+    tinfl_status st = tinfl_decompress(decomp,
+            (const mz_uint8 *)in, &in_bytes,
+            (mz_uint8 *)out, (mz_uint8 *)out, &out_bytes,
+            TINFL_FLAG_PARSE_ZLIB_HEADER |
+            TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+
+    tinfl_decompressor_free(decomp);
+
+    if (st != TINFL_STATUS_DONE || out_bytes != outlen || in_bytes != inlen)
         return CAS_ERR;
     return CAS_OK;
 }
