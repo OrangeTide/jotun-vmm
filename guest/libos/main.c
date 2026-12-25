@@ -115,6 +115,10 @@ kmain(unsigned long id)
                     con_printf(" %s", kprot_name(b));
         }
         con_putc('\n');
+        unsigned asidbits = arch_asid_bits();
+        if (asidbits)
+            con_printf("asid: %u-bit (%u usable)\n", asidbits,
+                       (1u << asidbits) - 1);
         if (missing && boot_kprot_require()) {
             con_puts("boot: kprot=require, halting\n");
             arch_halt();

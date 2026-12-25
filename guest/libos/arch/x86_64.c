@@ -538,6 +538,14 @@ arch_cpu_harden(void)
     return caps;
 }
 
+/* x86-64 uses no ASIDs: every CR3 reload flushes the TLB (PCIDE is off), so
+ * address spaces never alias. Report 0, meaning not applicable. */
+unsigned
+arch_asid_bits(void)
+{
+    return 0;
+}
+
 void
 arch_irq_enable(void)
 {

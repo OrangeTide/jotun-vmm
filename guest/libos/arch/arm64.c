@@ -416,6 +416,17 @@ arch_cpu_harden(void)
     return caps;
 }
 
+/* ID_AA64MMFR0_EL1.ASIDBits (bits [7:4]): 0b0010 means the cpu implements
+ * 16-bit ASIDs, anything else (0b0000) means 8-bit. Reported for the boot
+ * diagnostic; a 16-bit ASID allocator can key off the same read. */
+unsigned
+arch_asid_bits(void)
+{
+    uint64_t mmfr0;
+    __asm__ volatile ("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+    return ((mmfr0 >> 4) & 0xf) == 2 ? 16 : 8;
+}
+
 void
 arch_irq_enable(void)
 {

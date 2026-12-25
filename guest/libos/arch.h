@@ -101,6 +101,12 @@ void arch_fpu_init(void);
  * feature the cpu lacks is simply absent from the result. */
 uint32_t arch_cpu_harden(void);
 
+/* The number of ASID bits this cpu implements, for the diagnostic boot print
+ * and (later) a 16-bit ASID allocator. On arm64 this reads
+ * ID_AA64MMFR0_EL1.ASIDBits: 8 or 16. On x86-64, which uses no ASIDs (every
+ * CR3 write flushes), it returns 0, meaning not applicable. */
+unsigned arch_asid_bits(void);
+
 /* Enable this cpu's interrupt controller so it can receive the event vector
  * (the preemption tick and device events) from the host's in-kernel APIC. On
  * x86 this turns on the local APIC in x2APIC mode; the ISR sends EOI. Must run

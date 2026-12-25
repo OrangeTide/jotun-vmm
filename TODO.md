@@ -270,6 +270,55 @@ large build work. Roughly in dependency order:
       arm64 backend exists but its Linux run path is still unexercised locally).
       What scales a build is the memory and I/O work above, not the target arch.
 
+## arm64 ASID space: exhaustion fix and 16-bit widening
+
+The arm64 backend tags each process address space with an 8-bit ASID and
+reloads TTBR0 on a context switch with no TLB flush, relying on the ASID to
+keep each space's not-global user entries distinct. Only 255 ASIDs are usable
+(0 is the kernel and boot map), but `LINUX_NPROC` is 256, so a heavy parallel
+build that reaches 256 live address spaces exhausted the pool. `vmspace_new`
+did not notice: `asid_alloc` returned 0 and the new space ran with ASID 0,
+aliasing the kernel map and every other exhausted space in the TLB, and one
+process read another's memory. This is the likely cause of the long-build cc1
+heap corruption on the Pi 4.
+
+- [x] Refuse a new address space when ASIDs are exhausted, rather than running
+      with ASID 0. `vmspace_new` frees the half-built tables and returns 0,
+      which `fork` and `execve` already report as `ENOMEM` (execve keeps the old
+      image). This converts silent corruption into a clean, recoverable failure,
+      and caps concurrency at 255 on an 8-bit CPU. Done in arm64_vmspace.c.
+- [x] Boot probe for the ASID width. `arch_asid_bits()` reads
+      `ID_AA64MMFR0_EL1.ASIDBits` and cpu 0 prints `asid: <n>-bit (<m> usable)`
+      right after the `kprot:` line. x86-64 uses no ASIDs (every CR3 write
+      flushes) and reports 0, so the line is suppressed there. Read this on
+      pumpkin to learn the Cortex-A72's width before building the 16-bit path.
+- [ ] Widen to 16-bit ASIDs where the CPU supports them (65535 usable), so the
+      concurrency ceiling leaves `LINUX_NPROC` range. The handle already carries
+      the ASID in the TTBR0 ASID position and `g_addr` already excludes bits
+      [63:48], so `tbl()`, the handle build, the TLBI operands, and the switch
+      path are already width-agnostic. The scoped changes, all in
+      arm64_vmspace.c unless noted:
+      - In `geom_detect`, record the width from `ID_AA64MMFR0_EL1.ASIDBits`
+        (0b0010 means 16-bit) and set a `g_asid_max`.
+      - Set `TCR_EL1.AS` (bit 36) in `g_tcr` when 16-bit is available; it is
+        already written in `arch_mmu_init`.
+      - Size the `asid_used` bitmap to `g_asid_max` (65536 bits is 8 KiB;
+        prefer a boot-time `kmalloc` over a static array, as the kernel-heap
+        work moved big tables off `.bss`).
+      - Bound the `asid_alloc` loop on `g_asid_max`, and add a rotating
+        next-ASID cursor so allocation stays O(1) instead of scanning up to
+        65535 bits per fork/execve. The bitmap stays the source of truth.
+      - Widen the 8-bit masks: `asid_free((as >> 48) & 0xFF)` becomes
+        `& 0xFFFF`, and the "255 usable"/"bits [55:48]" comments update.
+      Fallback: an 8-bit-only CPU keeps today's behavior plus the exhaustion
+      guard, so there is no regression. No host change: ASID, TCR, TTBR0, and
+      TLBI are all managed by the guest at EL1. Verify on the Pi 4 (4 KiB
+      granule) and an Apple/HVF target (16 KiB granule): linux-smoke on both,
+      then a workload with more than 255 concurrent processes that previously
+      corrupted (or hit `ENOMEM` after the guard) must run clean. If the A72
+      reports 8-bit, this fix is inert there and rolling ASID generations (a
+      full TLB flush on rollover) are the alternative.
+
 ## Investigations (unscheduled, feasibility unknown)
 
 Research items captured so they are not lost. Each needs a feasibility pass
