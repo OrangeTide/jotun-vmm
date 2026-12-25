@@ -617,7 +617,7 @@ Suggested order: M10.0 first (unblocks the rest), then M10.4.
 
 ## M11: single-file packaging (done)
 
-Goal: one artifact that carries both the bootable unikernel ELF and its
+Goal: one artifact that carries both the bootable guest kernel ELF and its
 filesystem, docker-image style, and that spans several CPU architectures. A
 pull delivers a complete, signed, bootable image in one object set. Depends on
 M3 and M8.

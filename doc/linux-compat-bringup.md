@@ -27,6 +27,11 @@ The guest already runs the loaded program and the libOS in the same ring (there
 is no privilege boundary, which is the whole point of the unikernel model). So
 the "trap" is not a ring transition. The pieces:
 
+(Superseded: the Linux-compatible process model later added per-process address
+spaces and a user and kernel privilege split, so processes now run unprivileged
+and the syscall entry is a real ring transition. See `guest-security.md`. The
+rest of this section records the original same-ring experiment.)
+
 - `guest/libos/linuxelf.c` loads the ELF with the existing `elf_load_fid`. A
   static non-PIE binary is `ET_EXEC` linked at `0x400000`, which is exactly the
   window the native programs use (`JOTUN_PROG_BASE`), so it loads in place with
