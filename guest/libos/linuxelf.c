@@ -2064,7 +2064,7 @@ open_9p_write(const char *key, long flags, long mode)
             p9_clunk(p9fid);
             return -LERR_EXIST;
         }
-        uint8_t mode = (uint8_t)(P9_ORDWR | ((flags & O_TRUNC) ? P9_OTRUNC : 0));
+        uint32_t mode = P9_O_RDWR | ((flags & O_TRUNC) ? P9_O_TRUNC : 0u);
         if (p9_open_mode(p9fid, mode) != 0) {
             p9_clunk(p9fid);
             return -LERR_ACCES;
@@ -4675,23 +4675,23 @@ do_getdents64(long fd, void *buf, unsigned long count)
     /* Phase 1: the 9P directory stream. */
     if (f->p9fid && !f->of->d9done) {
         uint8_t kbuf[4096];
-        long got = p9_read(f->p9fid, f->of->pos, kbuf, sizeof kbuf);
+        long got = p9_readdir(f->p9fid, f->of->pos, kbuf, sizeof kbuf);
         if (got > 0) {
-            uint32_t off = 0, consumed = 0;
-            struct p9_stat e;
-            while (p9_dir_next(kbuf, (uint32_t)got, &off, &e)) {
+            uint32_t off = 0;
+            uint64_t next_pos = f->of->pos;
+            struct p9_dirent_l e;
+            while (p9_dirent_next(kbuf, (uint32_t)got, &off, &e)) {
                 unsigned long u = dirent_emit(out, used, count,
-                                              e.qid.path, (int64_t)(f->of->pos + off),
-                                              (e.qid.type & P9_QTDIR) ? DT_DIR : DT_REG,
-                                              e.name);
+                                              e.qid.path, (int64_t)e.offset,
+                                              (int)e.type, e.name);
                 if (u == 0)
                     break;              /* no room: leave for the next call */
                 used = u;
-                consumed = off;
+                next_pos = e.offset;
             }
             if (used == 0 && off > 0)
                 return -LERR_INVAL;     /* a single entry too big for the buffer */
-            f->of->pos += consumed;
+            f->of->pos = next_pos;
             if (used > 0)
                 return (long)used;      /* more 9P may remain; caller re-enters */
         }

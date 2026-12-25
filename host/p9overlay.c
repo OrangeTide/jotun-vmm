@@ -159,6 +159,22 @@ ov_walk(void *ctx, const struct p9_node *dir, const char *name,
     }
 }
 
+/* The synthetic nodes are never links, so only a name that belongs to the
+ * backend below needs the no-follow form. */
+static int
+ov_lwalk(void *ctx, const struct p9_node *dir, const char *name,
+         struct p9_node *out)
+{
+    struct p9overlay *ov = ctx;
+    int at_root = dir->handle[0] == OV_ROOT;
+
+    if (!ov->under->lwalk || (is_synth(dir) && !at_root)
+        || (at_root && strcmp(name, "net") == 0))
+        return ov_walk(ctx, dir, name, out);
+    return ov->under->lwalk(ov->under_ctx, at_root ? &ov->under_root : dir,
+                            name, out);
+}
+
 static int
 ov_emit_one(p9_emit_fn emit, void *ectx, const char *name, int is_dir,
             uint32_t mode, uint64_t qid_path)
@@ -310,6 +326,7 @@ static const struct p9_backend overlay_backend = {
     .removef = ov_removef,
     .renamef = ov_renamef,
     .openh = ov_openh,
+    .lwalk = ov_lwalk,
 };
 
 struct p9overlay *

@@ -1,4 +1,4 @@
-/* jotun_9p.h : the 9P2000 transport channel and a small wire codec.
+/* jotun_9p.h : the 9P2000.L transport channel and a small wire codec.
  *
  * Shared verbatim by the host 9P server and the freestanding guest 9P client.
  * It uses only fixed-width integer types and byte-wise access, no libc, so the
@@ -21,58 +21,86 @@
  * ring doorbell (jotun_abi.h). */
 #define JOTUN_P9_BASE       0x8000u
 #define JOTUN_P9_DOORBELL   0xE0100008ull
-#define JOTUN_P9_MSIZE      8192u
+#define JOTUN_P9_MSIZE      65536u
 
 struct jotun_p9 {
     uint32_t req_len;               /* bytes of a T-message in req */
-    uint32_t rsp_len;              /* bytes of an R-message in rsp */
+    uint32_t rsp_len;               /* bytes of an R-message in rsp */
     uint8_t  req[JOTUN_P9_MSIZE];
     uint8_t  rsp[JOTUN_P9_MSIZE];
 };
 
-/* 9P2000 message types. */
+/* Standard 9P2000.L message types (no Jotun-specific wire extensions). */
 enum {
-    P9_TVERSION = 100, P9_RVERSION = 101,
-    P9_TATTACH  = 104, P9_RATTACH  = 105,
-    P9_RERROR   = 107,
-    P9_TWALK    = 110, P9_RWALK    = 111,
-    P9_TOPEN    = 112, P9_ROPEN    = 113,
-    P9_TCREATE  = 114, P9_RCREATE  = 115,
-    P9_TREAD    = 116, P9_RREAD    = 117,
-    P9_TWRITE   = 118, P9_RWRITE   = 119,
-    P9_TCLUNK   = 120, P9_RCLUNK   = 121,
-    P9_TREMOVE  = 122, P9_RREMOVE  = 123,
-    P9_TSTAT    = 124, P9_RSTAT    = 125,
-    P9_TWSTAT   = 126, P9_RWSTAT   = 127,
-    /* Rename, modeled on 9P2000.L Trenameat: move oldname under olddirfid to
-     * newname under newdirfid. Both fids must name directories in one backend.
-     * Carried here as a jotun extension so a writable host mount can rename a
-     * file (temp-then-rename is how most tools write a file atomically). */
-    P9_TRENAME  = 128, P9_RRENAME  = 129,
-    /* Truncate fid's file to a given length, a jotun extension so a writable
-     * host mount can serve ftruncate/truncate. A linker and libelf size their
-     * output file after writing it; without this a kernel link fails at the
-     * objtool/elf_update step with "cannot write data to file". */
-    P9_TTRUNCATE = 130, P9_RTRUNCATE = 131,
+    P9_RLERROR   = 7,
+    P9_TLOPEN    = 12,  P9_RLOPEN    = 13,
+    P9_TLCREATE  = 14,  P9_RLCREATE  = 15,
+    P9_TREADLINK = 22,  P9_RREADLINK = 23,
+    P9_TGETATTR  = 24,  P9_RGETATTR  = 25,
+    P9_TSETATTR  = 26,  P9_RSETATTR  = 27,
+    P9_TREADDIR  = 40,  P9_RREADDIR  = 41,
+    P9_TMKDIR    = 72,  P9_RMKDIR    = 73,
+    P9_TRENAMEAT = 74,  P9_RRENAMEAT = 75,
+    P9_TVERSION  = 100, P9_RVERSION  = 101,
+    P9_TATTACH   = 104, P9_RATTACH   = 105,
+    P9_TWALK     = 110, P9_RWALK     = 111,
+    P9_TREAD     = 116, P9_RREAD     = 117,
+    P9_TWRITE    = 118, P9_RWRITE    = 119,
+    P9_TCLUNK    = 120, P9_RCLUNK    = 121,
+    P9_TREMOVE   = 122, P9_RREMOVE   = 123,
 };
 
-/* qid.type and stat.mode high bits. */
-#define P9_QTDIR    0x80u
-#define P9_QTFILE   0x00u
-#define P9_DMDIR    0x80000000u
-
-/* Widths of the major and minor fields of a Linux device number, the bound a
- * device-node value in an image tree must fit. jbundle validates --node and a
- * stored "major:minor" blob against these. */
+/* POSIX file-type bits (S_IFMT) carried in Rgetattr.mode and p9_node.ftype. */
+#define P9_FT_MASK  0170000u
+#define P9_FT_SOCK  0140000u
+#define P9_FT_LNK   0120000u
+#define P9_FT_REG   0100000u
+#define P9_FT_BLK   0060000u
+#define P9_FT_DIR   0040000u
+#define P9_FT_CHR   0020000u
+#define P9_FT_FIFO  0010000u
 #define P9_MAJOR_MAX 0xfffu
 #define P9_MINOR_MAX 0xfffffu
+#define P9_MKDEV(ma, mi) \
+    (((mi) & 0xffu) | ((uint32_t)(ma) << 8) | (((mi) & ~0xffu) << 12))
+
+/* Standard 9P2000.L qid.type bits. */
+#define P9_QTDIR     0x80u
+#define P9_QTSYMLINK 0x02u
+#define P9_QTFILE    0x00u
+
+/* Directory bit used internally by backends' create() callback. */
+#define P9_DMDIR     0x80000000u
+
+/* Standard 9P2000.L Tlopen / Tlcreate flags (Linux O_* values). */
+#define P9_O_RDONLY  0u
+#define P9_O_WRONLY  1u
+#define P9_O_RDWR    2u
+#define P9_O_ACCMODE 3u
+#define P9_O_TRUNC   0x200u
+
+/* Standard 9P2000.L Tgetattr request_mask bits. */
+#define P9_GETATTR_MODE  0x00000001ull
+#define P9_GETATTR_RDEV  0x00000010ull
+#define P9_GETATTR_MTIME 0x00000080ull
+#define P9_GETATTR_SIZE  0x00000200ull
+#define P9_GETATTR_BASIC 0x000007ffull
+
+/* Standard 9P2000.L Tsetattr valid bits. */
+#define P9_SETATTR_SIZE  0x00000008u
+
+/* Standard 9P2000.L Treaddir entry types (Linux DT_* values). */
+#define P9_DT_UNKNOWN 0u
+#define P9_DT_FIFO    1u
+#define P9_DT_CHR     2u
+#define P9_DT_DIR     4u
+#define P9_DT_BLK     6u
+#define P9_DT_REG     8u
+#define P9_DT_LNK     10u
+#define P9_DT_SOCK    12u
 
 #define P9_NOFID    0xffffffffu
 #define P9_NOTAG    0xffffu
-#define P9_OREAD    0u              /* open mode: read only */
-#define P9_OWRITE   1u              /* open mode: write only */
-#define P9_ORDWR    2u              /* open mode: read and write */
-#define P9_OTRUNC   0x10u           /* open mode flag: truncate on open */
 #define P9_MAXWELEM 16              /* max walk name elements */
 
 /* A qid is 13 wire bytes: type[1] version[4] path[8]. */
@@ -134,8 +162,8 @@ static inline void
 p9o_bytes(struct p9_out *o, const uint8_t *d, uint32_t len)
 {
     if (!o->ok || o->n + len > o->cap) { o->ok = 0; return; }
-    for (uint32_t i = 0; i < len; i++)
-        o->b[o->n++] = d[i];
+    __builtin_memcpy(o->b + o->n, d, len);
+    o->n += len;
 }
 
 /* A 9P string: len[2] followed by the bytes, no terminator. */

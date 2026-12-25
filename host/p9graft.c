@@ -81,16 +81,24 @@ gr_root(void *ctx, struct p9_node *out)
     return 0;
 }
 
+/* Walk in one backend, following a final symlink or (nofollow) not. */
 static int
-gr_walk(void *ctx, const struct p9_node *dir, const char *name,
-        struct p9_node *out)
+be_walk(const struct p9_backend *be, void *bctx, const struct p9_node *dir,
+        const char *name, struct p9_node *out, int nofollow)
+{
+    return (nofollow && be->lwalk ? be->lwalk : be->walk)(bctx, dir, name, out);
+}
+
+static int
+walk_common(void *ctx, const struct p9_node *dir, const char *name,
+            struct p9_node *out, int nofollow)
 {
     struct p9graft *g = ctx;
     unsigned id = tree_id(dir);
 
     if (id != 0) {                  /* inside a graft: delegate to its backend */
         struct graft_entry *e = &g->g[id - 1];
-        if (e->be->walk(e->ctx, dir, name, out) != 0)
+        if (be_walk(e->be, e->ctx, dir, name, out, nofollow) != 0)
             return -1;
         set_tree_id(out, id);
         return 0;
@@ -113,10 +121,24 @@ gr_walk(void *ctx, const struct p9_node *dir, const char *name,
         }
     }
 
-    if (g->base->walk(g->base_ctx, dir, name, out) != 0)
+    if (be_walk(g->base, g->base_ctx, dir, name, out, nofollow) != 0)
         return -1;
     set_tree_id(out, 0);
     return 0;
+}
+
+static int
+gr_walk(void *ctx, const struct p9_node *dir, const char *name,
+        struct p9_node *out)
+{
+    return walk_common(ctx, dir, name, out, 0);
+}
+
+static int
+gr_lwalk(void *ctx, const struct p9_node *dir, const char *name,
+         struct p9_node *out)
+{
+    return walk_common(ctx, dir, name, out, 1);
 }
 
 /* Retag each entry's qid with a tree id as it streams up to the real emit, so
@@ -282,6 +304,7 @@ static const struct p9_backend graft_backend = {
     .removef = gr_removef,
     .renamef = gr_renamef,
     .openh = gr_openh,
+    .lwalk = gr_lwalk,
 };
 
 struct p9graft *

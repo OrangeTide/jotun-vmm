@@ -19,10 +19,10 @@
 
 #include <stdint.h>
 
-/* The channel sits well above the 9P channel (jotun_9p.h ends near 0xC010) and
- * below the guest image at 1 MiB. The doorbell follows the SMP doorbells
- * (jotun_abi.h). */
-#define JOTUN_NET_BASE      0x10000u
+/* The channel sits above the 9P channel (jotun_9p.h: 0x8000 + 2*64 KiB, ending
+ * near 0x28008) and below the guest image at 1 MiB. The doorbell follows the
+ * SMP doorbells (jotun_abi.h). */
+#define JOTUN_NET_BASE      0x29000u
 #define JOTUN_NET_DOORBELL  0xE0100020ull
 #define JOTUN_NET_MSIZE     8192u
 #define JOTUN_NET_ADDRMAX   128u        /* a "host!port" address string */

@@ -20,7 +20,9 @@ int ns_mount(const char *at, const char *src);
 int ns_bind(const char *src, const char *at);
 
 /* Resolve path through the namespace and walk it from the 9P root into fid.
- * Returns 0 on a full walk, -1 otherwise. */
+ * ns_walk follows symlinks; ns_lwalk does not follow a symlink in the final
+ * component. Returns 0 on a full walk, -1 otherwise. */
 int ns_walk(const char *path, uint32_t fid);
+int ns_lwalk(const char *path, uint32_t fid);
 
 #endif /* LIBOS_NS_H */

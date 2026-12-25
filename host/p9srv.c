@@ -1,8 +1,9 @@
-/* p9srv.c : the read-only 9P2000 protocol server.
+/* p9srv.c : the 9P2000.L protocol server.
  *
  * One request is handled at a time. The server decodes a T-message, consults
- * the backend, and encodes the R-message. Directory reads serialize the
- * backend's listing into 9P stat structures and serve byte ranges of that. */
+ * the backend, and encodes the R-message. Directory reads (Treaddir) serialize
+ * the backend's listing into 9P2000.L dirent structures and serve byte ranges
+ * of that. */
 #include "p9srv.h"
 
 #include <stdlib.h>
@@ -10,6 +11,19 @@
 #include <unistd.h>
 
 #include "jotun_9p.h"
+
+/* Standard Linux errno values for Rlerror. */
+#define P9_ENOENT     2u
+#define P9_EIO        5u
+#define P9_EBADF      9u
+#define P9_EACCES     13u
+#define P9_EXDEV      18u
+#define P9_ENOTDIR    20u
+#define P9_EISDIR     21u
+#define P9_EINVAL     22u
+#define P9_ENFILE     23u
+#define P9_EROFS      30u
+#define P9_EOPNOTSUPP 95u
 
 void
 p9srv_init(struct p9srv *s, const struct p9_backend *be, void *ctx)
@@ -68,56 +82,67 @@ hold_fid_fd(struct p9srv *s, int fi, int for_write)
         s->fids[fi].hostfd = s->be->openh(s->ctx, &s->fids[fi].node, for_write);
 }
 
+static uint8_t
+qid_type(int is_dir, uint32_t ftype)
+{
+    return is_dir ? P9_QTDIR : ftype == P9_FT_LNK ? P9_QTSYMLINK : P9_QTFILE;
+}
+
+static uint8_t
+dirent_type(int is_dir, uint32_t ftype)
+{
+    if (is_dir)
+        return P9_DT_DIR;
+    switch (ftype) {
+    case P9_FT_LNK:  return P9_DT_LNK;
+    case P9_FT_CHR:  return P9_DT_CHR;
+    case P9_FT_BLK:  return P9_DT_BLK;
+    case P9_FT_FIFO: return P9_DT_FIFO;
+    case P9_FT_SOCK: return P9_DT_SOCK;
+    default:         return P9_DT_REG;
+    }
+}
+
+static uint32_t
+node_posix_mode(const struct p9_node *n)
+{
+    uint32_t ft = n->is_dir ? P9_FT_DIR : (n->ftype ? n->ftype : P9_FT_REG);
+    return ft | (n->mode & 0777u);
+}
+
 static void
 put_qid(struct p9_out *o, const struct p9_node *n)
 {
     struct p9_qid q = {
-        .type = n->is_dir ? P9_QTDIR : P9_QTFILE,
+        .type = qid_type(n->is_dir, n->ftype),
         .version = 0,
         .path = n->qid_path,
     };
     p9o_qid(o, &q);
 }
 
-/* Serialize one stat structure (its own size[2] prefix included). */
-static void
-put_stat(struct p9_out *o, const char *name, int is_dir, uint32_t mode,
-         uint64_t length, uint64_t qid_path, uint32_t mtime)
-{
-    uint16_t namelen = (uint16_t)strlen(name);
-    uint16_t sz = (uint16_t)(47 + namelen);     /* bytes after this size field */
-    struct p9_qid q = {
-        .type = is_dir ? P9_QTDIR : P9_QTFILE,
-        .version = 0,
-        .path = qid_path,
-    };
-
-    p9o_u16(o, sz);
-    p9o_u16(o, 0);                  /* type */
-    p9o_u32(o, 0);                  /* dev */
-    p9o_qid(o, &q);
-    p9o_u32(o, (mode & 0777u) | (is_dir ? P9_DMDIR : 0u));
-    p9o_u32(o, mtime);              /* atime (report mtime for both) */
-    p9o_u32(o, mtime);              /* mtime */
-    p9o_u64(o, length);
-    p9o_str(o, name);
-    p9o_str(o, "");                 /* uid */
-    p9o_str(o, "");                 /* gid */
-    p9o_str(o, "");                 /* muid */
-}
-
-/* Append one serialized stat entry to the server's growable directory buffer.
- * The emit_ctx is the p9srv. Grows the buffer as needed; -1 only if out of
- * memory, so a listing is bounded by host memory, not a fixed count. */
+/* Append one 9P2000.L dirent (qid[13] offset[8] type[1] name[s]) to the
+ * server's growable directory buffer. offset is the byte offset of the NEXT
+ * entry in dirbuf, so the client passes it directly to the next Treaddir. */
 static int
 dir_ser_emit(void *vctx, const struct p9_dirent *de)
 {
     struct p9srv *s = vctx;
-    uint8_t tmp[384];                   /* one stat: 2 + 47 + name(<=255) */
+    uint8_t tmp[320];                   /* 13 + 8 + 1 + 2 + name(<=255) */
     struct p9_out o;
+    struct p9_qid q = {
+        .type = qid_type(de->is_dir, de->ftype),
+        .version = 0,
+        .path = de->qid_path,
+    };
+    uint32_t namelen = (uint32_t)strlen(de->name);
+    uint64_t next_off = (uint64_t)s->dirbuf_len + 13 + 8 + 1 + 2 + namelen;
 
     p9o_init(&o, tmp, sizeof tmp);
-    put_stat(&o, de->name, de->is_dir, de->mode, de->length, de->qid_path, de->mtime);
+    p9o_qid(&o, &q);
+    p9o_u64(&o, next_off);
+    p9o_u8(&o, dirent_type(de->is_dir, de->ftype));
+    p9o_str(&o, de->name);
     if (!o.ok)
         return 0;                       /* skip an entry that will not fit */
 
@@ -146,12 +171,12 @@ reply_hdr(struct p9_out *o, uint8_t *rsp, uint32_t rspcap, uint8_t type,
 }
 
 static uint32_t
-reply_error(uint8_t *rsp, uint32_t rspcap, uint16_t tag, const char *msg)
+reply_error(uint8_t *rsp, uint32_t rspcap, uint16_t tag, uint32_t ecode)
 {
     struct p9_out o;
 
-    reply_hdr(&o, rsp, rspcap, P9_RERROR, tag);
-    p9o_str(&o, msg);
+    reply_hdr(&o, rsp, rspcap, P9_RLERROR, tag);
+    p9o_u32(&o, ecode);
     return p9o_finish(&o);
 }
 
@@ -167,7 +192,7 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
     uint8_t type = p9i_u8(&in);
     uint16_t tag = p9i_u16(&in);
     if (!in.ok)
-        return reply_error(rsp, rspcap, P9_NOTAG, "short message");
+        return reply_error(rsp, rspcap, P9_NOTAG, P9_EINVAL);
 
     switch (type) {
     case P9_TVERSION: {
@@ -182,7 +207,7 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
                 release_fid(s, i);
         reply_hdr(&o, rsp, rspcap, P9_RVERSION, tag);
         p9o_u32(&o, msize);
-        p9o_str(&o, "9P2000");
+        p9o_str(&o, "9P2000.L");
         return p9o_finish(&o);
     }
     case P9_TATTACH: {
@@ -191,14 +216,15 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         char uname[64], aname[64];
         p9i_str(&in, uname, sizeof uname);
         p9i_str(&in, aname, sizeof aname);
+        (void)p9i_u32(&in);         /* n_uname */
         if (!in.ok)
-            return reply_error(rsp, rspcap, tag, "bad Tattach");
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
         int i = alloc_fid(s, fid);
         if (i < 0)
-            return reply_error(rsp, rspcap, tag, "no fids");
+            return reply_error(rsp, rspcap, tag, P9_ENFILE);
         if (s->be->root(s->ctx, &s->fids[i].node) != 0) {
             s->fids[i].used = 0;
-            return reply_error(rsp, rspcap, tag, "no root");
+            return reply_error(rsp, rspcap, tag, P9_EIO);
         }
         reply_hdr(&o, rsp, rspcap, P9_RATTACH, tag);
         put_qid(&o, &s->fids[i].node);
@@ -209,10 +235,15 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         uint32_t newfid = p9i_u32(&in);
         uint16_t nwname = p9i_u16(&in);
         if (nwname > P9_MAXWELEM)
-            return reply_error(rsp, rspcap, tag, "too many names");
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
         int fi = find_fid(s, fid);
         if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+
+        /* Standard 9P2000.L Twalk does not follow symlinks; the client resolves
+         * them with Treadlink when needed. */
+        int (*step)(void *, const struct p9_node *, const char *,
+                    struct p9_node *) = s->be->lwalk ? s->be->lwalk : s->be->walk;
 
         struct p9_node cur = s->fids[fi].node;
         struct p9_qid qids[P9_MAXWELEM];
@@ -221,12 +252,12 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
             char name[256];
             p9i_str(&in, name, sizeof name);
             if (!in.ok)
-                return reply_error(rsp, rspcap, tag, "bad Twalk");
+                return reply_error(rsp, rspcap, tag, P9_EINVAL);
             struct p9_node next;
-            if (!cur.is_dir || s->be->walk(s->ctx, &cur, name, &next) != 0)
+            if (!cur.is_dir || step(s->ctx, &cur, name, &next) != 0)
                 break;
             cur = next;
-            qids[nq].type = cur.is_dir ? P9_QTDIR : P9_QTFILE;
+            qids[nq].type = qid_type(cur.is_dir, cur.ftype);
             qids[nq].version = 0;
             qids[nq].path = cur.qid_path;
             nq++;
@@ -234,11 +265,11 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         /* A walk that matched no leading component at all is an error; a
          * partial walk returns the qids it managed and sets no new fid. */
         if (nwname > 0 && nq == 0)
-            return reply_error(rsp, rspcap, tag, "not found");
+            return reply_error(rsp, rspcap, tag, P9_ENOENT);
         if (nq == nwname) {
             int ni = alloc_fid(s, newfid);
             if (ni < 0)
-                return reply_error(rsp, rspcap, tag, "no fids");
+                return reply_error(rsp, rspcap, tag, P9_ENFILE);
             s->fids[ni].node = cur;
             s->fids[ni].open = 0;
         }
@@ -248,30 +279,201 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
             p9o_qid(&o, &qids[k]);
         return p9o_finish(&o);
     }
-    case P9_TOPEN: {
+    case P9_TLOPEN: {
         uint32_t fid = p9i_u32(&in);
-        uint8_t mode = p9i_u8(&in);
+        uint32_t flags = p9i_u32(&in);
+        if (!in.ok)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
         int fi = find_fid(s, fid);
         if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
-        /* A write-intent open needs a writable backend. OTRUNC empties an
-         * existing file here, since the overlay's create path only reaches a
-         * file that already exists through a plain open. */
-        int wants_write = (mode & 3) == P9_OWRITE || (mode & 3) == P9_ORDWR
-                          || (mode & P9_OTRUNC);
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+        /* A special file has no contents here: the client implements devices
+         * itself, and nothing of the host's is reachable through one. */
+        if (s->fids[fi].node.ftype)
+            return reply_error(rsp, rspcap, tag, P9_EACCES);
+        int acc = (int)(flags & P9_O_ACCMODE);
+        int wants_write = acc == P9_O_WRONLY || acc == P9_O_RDWR
+                          || (flags & P9_O_TRUNC);
         if (wants_write && !s->be->writef)
-            return reply_error(rsp, rspcap, tag, "read-only");
-        if ((mode & P9_OTRUNC) && !s->fids[fi].node.is_dir) {
+            return reply_error(rsp, rspcap, tag, P9_EROFS);
+        if ((flags & P9_O_TRUNC) && !s->fids[fi].node.is_dir) {
             if (!s->be->truncate ||
                 s->be->truncate(s->ctx, &s->fids[fi].node, 0) != 0)
-                return reply_error(rsp, rspcap, tag, "truncate failed");
+                return reply_error(rsp, rspcap, tag, P9_EIO);
             s->fids[fi].node.length = 0;
         }
         s->fids[fi].open = 1;
         hold_fid_fd(s, fi, wants_write);
-        reply_hdr(&o, rsp, rspcap, P9_ROPEN, tag);
+        reply_hdr(&o, rsp, rspcap, P9_RLOPEN, tag);
         put_qid(&o, &s->fids[fi].node);
         p9o_u32(&o, 0);             /* iounit */
+        return p9o_finish(&o);
+    }
+    case P9_TLCREATE: {
+        uint32_t fid = p9i_u32(&in);
+        char name[256];
+        p9i_str(&in, name, sizeof name);
+        (void)p9i_u32(&in);         /* flags */
+        uint32_t mode = p9i_u32(&in);
+        (void)p9i_u32(&in);         /* gid */
+        if (!in.ok)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
+        int fi = find_fid(s, fid);
+        if (fi < 0)
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+        if (!s->be->create)
+            return reply_error(rsp, rspcap, tag, P9_EROFS);
+        struct p9_node nn;
+        if (s->be->create(s->ctx, &s->fids[fi].node, name,
+                          mode & 0777u, &nn) != 0)
+            return reply_error(rsp, rspcap, tag, P9_EACCES);
+        s->fids[fi].node = nn;
+        s->fids[fi].open = 1;
+        hold_fid_fd(s, fi, 1);
+        reply_hdr(&o, rsp, rspcap, P9_RLCREATE, tag);
+        put_qid(&o, &s->fids[fi].node);
+        p9o_u32(&o, 0);             /* iounit */
+        return p9o_finish(&o);
+    }
+    case P9_TMKDIR: {
+        uint32_t dfid = p9i_u32(&in);
+        char name[256];
+        p9i_str(&in, name, sizeof name);
+        uint32_t mode = p9i_u32(&in);
+        (void)p9i_u32(&in);         /* gid */
+        if (!in.ok)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
+        int fi = find_fid(s, dfid);
+        if (fi < 0)
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+        if (!s->be->create)
+            return reply_error(rsp, rspcap, tag, P9_EROFS);
+        struct p9_node nn;
+        if (s->be->create(s->ctx, &s->fids[fi].node, name,
+                          P9_DMDIR | (mode & 0777u), &nn) != 0)
+            return reply_error(rsp, rspcap, tag, P9_EACCES);
+        reply_hdr(&o, rsp, rspcap, P9_RMKDIR, tag);
+        put_qid(&o, &nn);
+        return p9o_finish(&o);
+    }
+    case P9_TREADLINK: {
+        uint32_t fid = p9i_u32(&in);
+        if (!in.ok)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
+        int fi = find_fid(s, fid);
+        if (fi < 0)
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+        struct p9_node *n = &s->fids[fi].node;
+        if (n->ftype != P9_FT_LNK)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
+        char target[4096];
+        long got = s->be->readf(s->ctx, n, 0, target, sizeof target - 1);
+        if (got < 0)
+            return reply_error(rsp, rspcap, tag, P9_EIO);
+        target[got] = '\0';
+        reply_hdr(&o, rsp, rspcap, P9_RREADLINK, tag);
+        p9o_str(&o, target);
+        return p9o_finish(&o);
+    }
+    case P9_TGETATTR: {
+        uint32_t fid = p9i_u32(&in);
+        uint64_t mask = p9i_u64(&in);
+        if (!in.ok)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
+        int fi = find_fid(s, fid);
+        if (fi < 0)
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+        struct p9_node *n = &s->fids[fi].node;
+        uint64_t valid = mask & P9_GETATTR_BASIC;
+        reply_hdr(&o, rsp, rspcap, P9_RGETATTR, tag);
+        p9o_u64(&o, valid);
+        put_qid(&o, n);
+        p9o_u32(&o, node_posix_mode(n));
+        p9o_u32(&o, 0);                     /* uid */
+        p9o_u32(&o, 0);                     /* gid */
+        p9o_u64(&o, 1);                     /* nlink */
+        p9o_u64(&o, n->rdev);               /* rdev */
+        p9o_u64(&o, n->length);             /* size */
+        p9o_u64(&o, 4096);                  /* blksize */
+        p9o_u64(&o, (n->length + 511) / 512); /* blocks */
+        p9o_u64(&o, n->mtime);              /* atime_sec */
+        p9o_u64(&o, 0);                     /* atime_nsec */
+        p9o_u64(&o, n->mtime);              /* mtime_sec */
+        p9o_u64(&o, 0);                     /* mtime_nsec */
+        p9o_u64(&o, n->mtime);              /* ctime_sec */
+        p9o_u64(&o, 0);                     /* ctime_nsec */
+        p9o_u64(&o, 0);                     /* btime_sec */
+        p9o_u64(&o, 0);                     /* btime_nsec */
+        p9o_u64(&o, 0);                     /* gen */
+        p9o_u64(&o, 0);                     /* data_version */
+        return p9o_finish(&o);
+    }
+    case P9_TSETATTR: {
+        uint32_t fid = p9i_u32(&in);
+        uint32_t valid = p9i_u32(&in);
+        (void)p9i_u32(&in);         /* mode */
+        (void)p9i_u32(&in);         /* uid */
+        (void)p9i_u32(&in);         /* gid */
+        uint64_t size = p9i_u64(&in);
+        (void)p9i_u64(&in);         /* atime_sec */
+        (void)p9i_u64(&in);         /* atime_nsec */
+        (void)p9i_u64(&in);         /* mtime_sec */
+        (void)p9i_u64(&in);         /* mtime_nsec */
+        if (!in.ok)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
+        int fi = find_fid(s, fid);
+        if (fi < 0)
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+        if (valid & P9_SETATTR_SIZE) {
+            if (!s->be->truncate)
+                return reply_error(rsp, rspcap, tag, P9_EROFS);
+            if (s->be->truncate(s->ctx, &s->fids[fi].node, size) != 0)
+                return reply_error(rsp, rspcap, tag, P9_EIO);
+            s->fids[fi].node.length = size;
+        }
+        reply_hdr(&o, rsp, rspcap, P9_RSETATTR, tag);
+        return p9o_finish(&o);
+    }
+    case P9_TREADDIR: {
+        uint32_t fid = p9i_u32(&in);
+        uint64_t offset = p9i_u64(&in);
+        uint32_t count = p9i_u32(&in);
+        if (!in.ok)
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
+        int fi = find_fid(s, fid);
+        if (fi < 0)
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
+        struct p9_node *n = &s->fids[fi].node;
+        if (!n->is_dir)
+            return reply_error(rsp, rspcap, tag, P9_ENOTDIR);
+
+        uint32_t room = (rspcap > 11) ? rspcap - 11 : 0;
+        if (count > room)
+            count = room;
+
+        if (offset == 0 || !s->dir_valid || s->dir_fid != fid) {
+            s->dirbuf_len = 0;
+            if (s->be->list(s->ctx, n, dir_ser_emit, s) != 0)
+                return reply_error(rsp, rspcap, tag, P9_EIO);
+            s->dir_fid = fid;
+            s->dir_valid = 1;
+        }
+        uint32_t total = s->dirbuf_len;
+        uint32_t start = (offset < total) ? (uint32_t)offset : total;
+        /* Emit only whole entries that fit in count bytes. */
+        uint32_t end = start;
+        while (end + 24 <= total) {
+            uint16_t nlen = (uint16_t)(s->dirbuf[end + 22]
+                                       | ((uint16_t)s->dirbuf[end + 23] << 8));
+            uint32_t esz = 24u + nlen;
+            if (end - start + esz > count)
+                break;
+            end += esz;
+        }
+        uint32_t send = end - start;
+        reply_hdr(&o, rsp, rspcap, P9_RREADDIR, tag);
+        p9o_u32(&o, send);
+        p9o_bytes(&o, s->dirbuf + start, send);
         return p9o_finish(&o);
     }
     case P9_TREAD: {
@@ -280,8 +482,12 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         uint32_t count = p9i_u32(&in);
         int fi = find_fid(s, fid);
         if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
         struct p9_node *n = &s->fids[fi].node;
+        if (n->is_dir)
+            return reply_error(rsp, rspcap, tag, P9_EISDIR);
+        if (n->ftype)
+            return reply_error(rsp, rspcap, tag, P9_EACCES);
 
         /* Bound the reply to the buffer: header(7) + count[4] = 11 bytes. */
         uint32_t room = (rspcap > 11) ? rspcap - 11 : 0;
@@ -289,43 +495,22 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
             count = room;
 
         reply_hdr(&o, rsp, rspcap, P9_RREAD, tag);
-
-        if (n->is_dir) {
-            /* Serialize the whole listing once, at the start of a read (offset
-             * 0) or when the cache holds a different fid, then serve the
-             * requested byte slice of it. A read that splits a stat entry at
-             * its end is fine: the client consumes only whole entries and
-             * re-reads from the next entry's offset. */
-            if (offset == 0 || !s->dir_valid || s->dir_fid != fid) {
-                s->dirbuf_len = 0;
-                if (s->be->list(s->ctx, n, dir_ser_emit, s) != 0)
-                    return reply_error(rsp, rspcap, tag, "list failed");
-                s->dir_fid = fid;
-                s->dir_valid = 1;
-            }
-            uint32_t total = s->dirbuf_len;
-            uint32_t start = (offset < total) ? (uint32_t)offset : total;
-            uint32_t avail = total - start;
-            if (count > avail)
-                count = avail;
-            p9o_u32(&o, count);
-            p9o_bytes(&o, s->dirbuf + start, count);
+        p9o_u32(&o, 0);
+        long got;
+        if (s->fids[fi].hostfd >= 0) {
+            ssize_t r = pread(s->fids[fi].hostfd, o.b + o.n, count,
+                              (off_t)offset);
+            got = r < 0 ? -1 : r;
         } else {
-            uint8_t tmp[JOTUN_P9_MSIZE];
-            if (count > sizeof tmp)
-                count = sizeof tmp;
-            long got;
-            if (s->fids[fi].hostfd >= 0) {
-                ssize_t r = pread(s->fids[fi].hostfd, tmp, count, (off_t)offset);
-                got = r < 0 ? -1 : r;
-            } else {
-                got = s->be->readf(s->ctx, n, offset, tmp, count);
-            }
-            if (got < 0)
-                return reply_error(rsp, rspcap, tag, "read failed");
-            p9o_u32(&o, (uint32_t)got);
-            p9o_bytes(&o, tmp, (uint32_t)got);
+            got = s->be->readf(s->ctx, n, offset, o.b + o.n, count);
         }
+        if (got < 0)
+            return reply_error(rsp, rspcap, tag, P9_EIO);
+        o.b[7] = (uint8_t)got;
+        o.b[8] = (uint8_t)(got >> 8);
+        o.b[9] = (uint8_t)(got >> 16);
+        o.b[10] = (uint8_t)(got >> 24);
+        o.n += (uint32_t)got;
         return p9o_finish(&o);
     }
     case P9_TCLUNK: {
@@ -338,59 +523,18 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         reply_hdr(&o, rsp, rspcap, P9_RCLUNK, tag);
         return p9o_finish(&o);
     }
-    case P9_TSTAT: {
-        uint32_t fid = p9i_u32(&in);
-        int fi = find_fid(s, fid);
-        if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
-        struct p9_node *n = &s->fids[fi].node;
-        const char *name = n->name[0] ? n->name : "/";
-        reply_hdr(&o, rsp, rspcap, P9_RSTAT, tag);
-        /* Rstat carries a 2-byte count before the stat structure. */
-        uint16_t namelen = (uint16_t)strlen(name);
-        p9o_u16(&o, (uint16_t)(49 + namelen));
-        put_stat(&o, name, n->is_dir, n->mode, n->length, n->qid_path, n->mtime);
-        return p9o_finish(&o);
-    }
-    case P9_TCREATE: {
-        /* Create a child of the directory fid points at, then make fid refer to
-         * the new file, open for writing (9P2000 semantics). perm's P9_DMDIR
-         * bit selects a directory. */
-        uint32_t fid = p9i_u32(&in);
-        char name[256];
-        p9i_str(&in, name, sizeof name);
-        uint32_t perm = p9i_u32(&in);
-        (void)p9i_u8(&in);          /* mode; we always open the result writable */
-        if (!in.ok)
-            return reply_error(rsp, rspcap, tag, "bad Tcreate");
-        int fi = find_fid(s, fid);
-        if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
-        if (!s->be->create)
-            return reply_error(rsp, rspcap, tag, "read-only");
-        struct p9_node nn;
-        if (s->be->create(s->ctx, &s->fids[fi].node, name, perm, &nn) != 0)
-            return reply_error(rsp, rspcap, tag, "create failed");
-        s->fids[fi].node = nn;
-        s->fids[fi].open = 1;
-        hold_fid_fd(s, fi, 1);      /* read-write: a create-write-read fid reuses it */
-        reply_hdr(&o, rsp, rspcap, P9_RCREATE, tag);
-        put_qid(&o, &s->fids[fi].node);
-        p9o_u32(&o, 0);             /* iounit */
-        return p9o_finish(&o);
-    }
     case P9_TWRITE: {
         uint32_t fid = p9i_u32(&in);
         uint64_t offset = p9i_u64(&in);
         uint32_t count = p9i_u32(&in);
         if (!in.ok || in.p + count > in.len)
-            return reply_error(rsp, rspcap, tag, "bad Twrite");
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
         const uint8_t *data = in.b + in.p;      /* the payload follows count */
         int fi = find_fid(s, fid);
         if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
         if (!s->be->writef)
-            return reply_error(rsp, rspcap, tag, "read-only");
+            return reply_error(rsp, rspcap, tag, P9_EROFS);
         long wrote;
         if (s->fids[fi].hostfd >= 0) {
             ssize_t w = pwrite(s->fids[fi].hostfd, data, count, (off_t)offset);
@@ -399,7 +543,7 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
             wrote = s->be->writef(s->ctx, &s->fids[fi].node, offset, data, count);
         }
         if (wrote < 0)
-            return reply_error(rsp, rspcap, tag, "write failed");
+            return reply_error(rsp, rspcap, tag, P9_EIO);
         if (offset + (uint64_t)wrote > s->fids[fi].node.length)
             s->fids[fi].node.length = offset + (uint64_t)wrote;
         reply_hdr(&o, rsp, rspcap, P9_RWRITE, tag);
@@ -407,60 +551,41 @@ p9srv_handle(struct p9srv *s, const uint8_t *req, uint32_t reqlen,
         return p9o_finish(&o);
     }
     case P9_TREMOVE: {
-        /* Remove the file the fid names, then clunk the fid (9P2000: Tremove
-         * always clunks, success or not). */
         uint32_t fid = p9i_u32(&in);
         int fi = find_fid(s, fid);
         if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
         int rc = s->be->removef ? s->be->removef(s->ctx, &s->fids[fi].node) : -1;
         release_fid(s, fi);
         if (s->dir_valid && s->dir_fid == fid)
             s->dir_valid = 0;
         if (rc != 0)
-            return reply_error(rsp, rspcap, tag, "remove failed");
+            return reply_error(rsp, rspcap, tag, P9_EACCES);
         reply_hdr(&o, rsp, rspcap, P9_RREMOVE, tag);
         return p9o_finish(&o);
     }
-    case P9_TRENAME: {
-        /* Move oldname under olddirfid to newname under newdirfid. */
+    case P9_TRENAMEAT: {
         uint32_t olddirfid = p9i_u32(&in);
-        uint32_t newdirfid = p9i_u32(&in);
         char oldname[256], newname[256];
         p9i_str(&in, oldname, sizeof oldname);
+        uint32_t newdirfid = p9i_u32(&in);
         p9i_str(&in, newname, sizeof newname);
         if (!in.ok)
-            return reply_error(rsp, rspcap, tag, "bad Trename");
+            return reply_error(rsp, rspcap, tag, P9_EINVAL);
         int oi = find_fid(s, olddirfid);
         int ni = find_fid(s, newdirfid);
         if (oi < 0 || ni < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
+            return reply_error(rsp, rspcap, tag, P9_EBADF);
         if (!s->be->renamef)
-            return reply_error(rsp, rspcap, tag, "read-only");
+            return reply_error(rsp, rspcap, tag, P9_EROFS);
         if (s->be->renamef(s->ctx, &s->fids[oi].node, oldname,
                            &s->fids[ni].node, newname) != 0)
-            return reply_error(rsp, rspcap, tag, "rename failed");
+            return reply_error(rsp, rspcap, tag, P9_EXDEV);
         s->dir_valid = 0;           /* a listing may have changed */
-        reply_hdr(&o, rsp, rspcap, P9_RRENAME, tag);
-        return p9o_finish(&o);
-    }
-    case P9_TTRUNCATE: {
-        /* Truncate fid's file to len. */
-        uint32_t fid = p9i_u32(&in);
-        uint64_t len = p9i_u64(&in);
-        if (!in.ok)
-            return reply_error(rsp, rspcap, tag, "bad Ttruncate");
-        int fi = find_fid(s, fid);
-        if (fi < 0)
-            return reply_error(rsp, rspcap, tag, "bad fid");
-        if (!s->be->truncate)
-            return reply_error(rsp, rspcap, tag, "read-only");
-        if (s->be->truncate(s->ctx, &s->fids[fi].node, len) != 0)
-            return reply_error(rsp, rspcap, tag, "truncate failed");
-        reply_hdr(&o, rsp, rspcap, P9_RTRUNCATE, tag);
+        reply_hdr(&o, rsp, rspcap, P9_RRENAMEAT, tag);
         return p9o_finish(&o);
     }
     default:
-        return reply_error(rsp, rspcap, tag, "unsupported message");
+        return reply_error(rsp, rspcap, tag, P9_EOPNOTSUPP);
     }
 }

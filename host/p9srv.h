@@ -23,6 +23,8 @@ struct p9_node {
     uint64_t length;                /* file size, 0 for directories */
     uint64_t qid_path;              /* stable unique id for the qid */
     uint32_t mtime;                 /* modification time, Unix seconds (0 if none) */
+    uint32_t ftype;                 /* P9_FT_* for a special file, else 0 */
+    uint32_t rdev;                  /* P9_MKDEV device number, for a device */
     char     handle[P9_HANDLE_MAX]; /* backend handle (hash or relative path) */
     char     name[256];             /* leaf name, for stat */
 };
@@ -35,6 +37,8 @@ struct p9_dirent {
     uint64_t length;
     uint64_t qid_path;
     uint32_t mtime;                 /* modification time, Unix seconds (0 if none) */
+    uint32_t ftype;                 /* P9_FT_* for a special file, else 0 */
+    uint32_t rdev;                  /* P9_MKDEV device number, for a device */
 };
 
 /* A directory listing streams its entries to this callback, one at a time, so
@@ -78,11 +82,16 @@ struct p9_backend {
      * >= 0, or -1 to decline (the server then uses readf/writef). for_write opens
      * read-write so one descriptor serves a create-write-read sequence. */
     int  (*openh)(void *ctx, const struct p9_node *file, int for_write);
+    /* Optional. Like walk, but a name that is a symlink yields the link itself
+     * (ftype P9_FT_LNK, readf returning the target) rather than what it points
+     * at. A backend that leaves this NULL is served by walk instead. */
+    int  (*lwalk)(void *ctx, const struct p9_node *dir, const char *name,
+                  struct p9_node *out);
 };
 
 /* Must cover the guest's 9P fid pool (GFID_MAX in guest/libos/linuxelf.c) plus
  * its interp-loader fid and a scratch fid, with headroom. */
-#define P9_MAXFID 160
+#define P9_MAXFID 1100
 
 struct p9srv {
     const struct p9_backend *be;

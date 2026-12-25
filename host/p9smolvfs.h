@@ -23,6 +23,17 @@ const struct p9_backend *p9smolvfs_open(const char *depot, const char *ref,
  * directory, or on error. Used to lift the kernel image out of the bundle. */
 int p9smolvfs_readfile(void *ctx, const char *path, void **out, size_t *len);
 
+/* Whether the served imageset carries a run configuration for this arch. Such
+ * an image is a container image: its boot/kernel (if any) must not be lifted
+ * as the guest kernel, because the image author, not the sandbox operator,
+ * chose those bytes. */
+int p9smolvfs_has_runconf(void *ctx);
+
+/* Fetch the served image's run-configuration blob (see runconf.h) as a
+ * malloc'd NUL-terminated text, or NULL in *out when the image has none.
+ * Returns 0 on success, -1 on error. */
+int p9smolvfs_runconf(void *ctx, char **out);
+
 /* Release a context returned by p9smolvfs_open. */
 void p9smolvfs_close(void *ctx);
 

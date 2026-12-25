@@ -152,6 +152,8 @@ fill_node(struct p9_node *out, const char *rel, const char *name,
     out->length = out->is_dir ? 0 : (uint64_t)st->st_size;
     out->qid_path = (uint64_t)st->st_ino;       /* host inode: stable, unique */
     out->mtime = (uint32_t)st->st_mtime;        /* real host mtime, Unix seconds */
+    out->ftype = 0;                             /* links are followed, not shown */
+    out->rdev = 0;
     strncpy(out->handle, rel, sizeof out->handle - 1);
     out->handle[sizeof out->handle - 1] = '\0';
     strncpy(out->name, name, sizeof out->name - 1);
