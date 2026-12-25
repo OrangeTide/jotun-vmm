@@ -3,6 +3,26 @@
 Notable changes to Jotun. The version is the single line in `version.mk`; each
 release is tagged `v<version>`.
 
+## 0.35.1
+
+Docs only. Brought the design and roadmap docs in line with the
+Linux-compatible process model.
+
+### Changed
+
+- `doc/unikernel-design.md`: rewrote the trust and isolation model (section 3)
+  to describe the per-process address spaces, the user and kernel privilege
+  split, and Unix-permission isolation that replaced the original MMU-less,
+  single-trust-domain design, pointing to `doc/guest-security.md` for the
+  enforced guarantees. Reframed the unikernel language in the title, goal, and
+  related notes, and marked the completed staged roadmap.
+- `doc/roadmap.md`: added the M16 entry for the Linux-compatible process model
+  (per-process paging and the privilege split, the syscall and VFS layer,
+  dynamic glibc from host mounts, signals, preemption, AF_UNIX, guest-user
+  isolation, and the real workloads built in-guest).
+- `doc/linux-compat-bringup.md`: noted that the original same-ring model was
+  superseded by the privilege split.
+
 ## 0.35.0
 
 A large capability expansion: the sandbox now isolates guest processes,
