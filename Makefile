@@ -470,6 +470,13 @@ linux-run: $(TARGET) libos.elf | build
 	$(EXAMPLE_ENV) JOTUN_BUNDLE=$(BUNDLE_DEPOT) JOTUN_REF=root \
 	    ./$(TARGET) libos.elf bin $(notdir $(BIN)) $(ARGS)
 
+## Run the x86-64 suite locally without a Linux x86-64 host: boot an x86-64
+## Debian guest under QEMU with nested SVM and run jotun's KVM backend inside
+## it. Slow (twice emulated). NESTED_ONLY="linuxhello ..." limits the guest
+## programs. See tools/qemu-nested.sh.
+linux-nested:
+	./tools/qemu-nested.sh
+
 ## Demo: build a Linux kernel from source inside the guest. This is a
 ## demonstration of the in-guest toolchain over a real project, not part of the
 ## normal build or the regression suite. It serves a distro userland as the
@@ -567,4 +574,4 @@ clean:
 	rm -f $(TARGET) libos.elf castool jbundle joci
 	rm -rf $(BUNDLE_DEPOT) image-depot bundle-staging build
 
-.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-smoke linux-tmp-mount linux-cmdline linux-run linux-kernel-demo
+.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-smoke linux-tmp-mount linux-cmdline linux-run linux-nested linux-kernel-demo

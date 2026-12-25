@@ -216,14 +216,17 @@ fixes that. Enforcement is on by default, with no switch to disable it.
   1000, the three tests above on Linux (docker), and the compile timing. It has run on
   arm64 only.
 
-**x86-64 KVM verification:** x86-64 guest code (`guest/libos/arch/x86_64_*`) has
-only been syntax-checked on the arm64 Mac. Proving the x86-64 isolation claim
-requires running `make linux-smoke` on a Linux x86-64 host (or CI runner) with a
-usable `/dev/kvm` and `musl-gcc`, expanding `example/linuxel0.c`'s x86 branch
-beyond `0x100000` to cover the 9P ring, boot block, kernel heap, and physmap,
-fixing anything the run surfaces in the CPL3/XSAVE/sigreturn paths, and
-confirming `.github/workflows/ci.yml` executes the KVM step rather than skipping
-it with a warning.
+**x86-64 KVM verification:** `make linux-nested` (see `tools/qemu-nested.sh`)
+runs the x86-64 suite without a Linux x86-64 host: it builds an x86-64 Debian
+guest in Docker, boots it under QEMU with nested SVM, and runs jotun's KVM
+backend inside it. The full suite takes 15-25 minutes (twice emulated), and
+the two timing tests (`linuxitimer`, `linuxpreempt`) are unreliable there
+because emulated time dilates wall-clock; they need a real KVM host. A nested
+run passes the rest, including `linuxel0`'s x86-64 probes of the 9P ring, boot
+block, kernel heap and physmap, and `kprot.test`. Still open: confirming
+`.github/workflows/ci.yml` executes its KVM step rather than skipping it with
+a warning (that needs a push), and the host-built x86-64 boot identity map,
+which is read-write until the guest's first CR3 switch.
 
 ## 8. Order of work
 
