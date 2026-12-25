@@ -39,8 +39,7 @@
 
 /* The 9P fid used to load the program ELF, distinct from the native loader's
  * (prog.c uses 10), and the pool of fids backing open file descriptors. */
-#define LINUX_FID      12u
-#define LINUX_IFID     13u          /* loads the PT_INTERP dynamic linker */
+#define LINUX_FID      12u          /* boot-time loader only (pre-dispatch) */
 #define LINUX_FID_BASE 32u          /* 9P-backed opens use fids 32..32+GFID_MAX */
 
 /* The Linux program's address space, independent of the native program window.
@@ -100,8 +99,15 @@
 #define O_TRUNC     0x0200
 #define O_APPEND    0x0400
 #define O_NONBLOCK  0x0800      /* non-blocking: reads/writes return EAGAIN not block */
+/* These two differ by architecture: arm64 gives 0x10000 and 0x20000 to O_DIRECT
+ * and O_LARGEFILE, and musl passes the latter on every open. */
+#if defined(__aarch64__)
+#define O_DIRECTORY 0x4000
+#define O_NOFOLLOW  0x8000      /* do not follow a symlink at the final component */
+#else
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW  0x20000     /* do not follow a symlink at the final component */
+#endif
 #define O_LARGEFILE 0x8000      /* the kernel sets this on every 64-bit open */
 #define O_CLOEXEC   0x80000     /* close this fd on execve */
 #define FD_CLOEXEC  1           /* the fcntl F_GETFD/F_SETFD close-on-exec bit */
@@ -164,6 +170,7 @@
 #define LERR_NOTTY  25
 #define LERR_NOSYS  38
 #define LERR_NOENT  2
+#define LERR_NXIO   6           /* ENXIO: no driver behind a device or socket node */
 #define LERR_ROFS   30
 #define LERR_PIPE   32          /* EPIPE: write to a pipe with no readers */
 #define LERR_CHILD  10          /* ECHILD: wait with no children */
@@ -451,16 +458,26 @@ guest_epoch(void)
 }
 
 /* Nanoseconds since boot, monotonic. With the host preemption timer running,
- * this comes from the tick counter the host advances in wall time (accurate and
- * steady regardless of the guest's interrupt state). Without a timer there is no
- * real clock, so it falls back to the cycle counter read as nanoseconds (the old
- * behavior: it assumes roughly 1 GHz and only stands in for a real clock). */
+ * this comes from the tick counter the host advances in wall time. Without a
+ * timer, it converts the arch counter using arch_cycles_hz() (cntfrq_el0 on
+ * arm64, 1 GHz approximation on x86-64). */
 static uint64_t
 guest_mono_ns(void)
 {
     uint32_t hz = boot_timer_hz();
-    if (hz == 0)
-        return arch_cycles();           /* no timer: cycles as ns, approximate */
+    if (hz == 0) {
+        static uint64_t base;
+        static uint64_t freq;
+        uint64_t c = arch_cycles();
+        if (!freq) {
+            base = c;
+            freq = arch_cycles_hz();
+            if (!freq)
+                freq = 1000000000ULL;
+        }
+        uint64_t dc = c - base;
+        return (dc / freq) * 1000000000ULL + ((dc % freq) * 1000000000ULL) / freq;
+    }
     uint64_t per_tick_ns = 1000000000ULL / hz;
     return boot_timer_ticks() * per_tick_ns;
 }
@@ -626,6 +643,8 @@ static struct usock *usocks;            /* [USOCK_MAX], kmalloc'd at init */
  * while the fd tables are per process. Freed when the last fd closes (nref 0). */
 struct ofile {
     int      nref;              /* fds across all processes pointing here */
+    int      busy;              /* a 9P transfer owns the cursor (of_lock) */
+    int      nwait;             /* threads asleep in of_lock */
     uint64_t pos;               /* read/write cursor, or 9P dir offset (phase 1) */
     int      d9done;            /* getdents: the 9P phase is finished */
     uint32_t dov;               /* getdents: overlay scan cursor */
@@ -722,6 +741,13 @@ struct lshared {
      * per-process: shared by a process's threads, copied on fork and on the
      * posix_spawn child, and preserved across execve. */
     char     cwd[RAMFS_NAME];
+    /* Process credentials: real, effective, and saved user/group IDs.
+     * Inherited across fork/vfork/execve; 0 is root. */
+    uint32_t uid, euid, suid;
+    uint32_t gid, egid, sgid;
+    /* Process group and session IDs for tty job control. */
+    int      pgid;
+    int      sid;
 };
 
 /* A thread: one schedulable context. Its trapframe (the arch's user register
@@ -749,6 +775,7 @@ struct lproc {
     uint64_t ss_sp, ss_size;
     int      ss_flags;
     uint64_t sleep_deadline;/* nonzero: this thread sleeps until this timer tick */
+    void    *wait_chan;     /* nonzero: object this thread is blocked on */
     long cur_nr;            /* syscall this thread is currently in (spin watchdog) */
 };
 
@@ -762,7 +789,13 @@ static struct lproc *procs;             /* [LINUX_NPROC] */
 /* The running thread. Set by the resume hook before the scheduler runs a thread
  * task, and read by the assembly as lproc_cur. All the do_* syscall helpers
  * reach their file table and arena through it. */
+#ifdef __aarch64__
+#define lproc_cur (*(struct lproc **)arch_get_percpu())
+#else
 struct lproc *lproc_cur;
+#endif
+static vmspace_t kernel_as;
+static void to_kernel_as(void) { if (kernel_as) vmspace_switch(kernel_as); }
 
 /* Reach the running process's shared state by the bare names the helpers use. */
 #define fds       (lproc_cur->sh->fdtab)
@@ -851,8 +884,11 @@ void linux_fault_entry(long vec, uint64_t addr) __attribute__((noreturn));
  * futex must let the task it is waiting for take the lock and make progress.
  * The acquire path yields on contention rather than spinning hard, so a holder
  * that the timer preempted is rescheduled and finishes instead of deadlocking a
- * single vcpu. (lproc_cur is still one global, so the Linux path remains single
- * vcpu for now; this lock is what a move to several would also need.) */
+ * single vcpu. 9P data transfers also drop it around the host doorbell (p9.c
+ * hooks, below): the channel lock serializes the transfer itself, and the fd
+ * paths pin their fid and open-file description across the drop. Metadata
+ * operations (walk/open/stat/...) keep the lock, so multi-step opens stay
+ * atomic against other opens. */
 static volatile int giant_held;
 
 static void
@@ -868,6 +904,21 @@ giant_unlock(void)
     __atomic_store_n(&giant_held, 0, __ATOMIC_RELEASE);
 }
 
+/* Retake the giant lock after a 9P doorbell drop (p9.c's take hook). This
+ * must spin without yielding: yielding here would run another task on this
+ * cpu mid-syscall, and that task's lx_block/lx_yield would clear the lock
+ * it never held, corrupting ownership while the real holder (on another
+ * cpu, perhaps waiting for the channel lock we just released) still has it.
+ * Spinning is safe: the holder runs on another cpu (or nowhere, on one cpu)
+ * and reaches a drop point or the end of its syscall without needing this
+ * cpu, since kernel tasks are cooperative and never preempted in ring 0. */
+static void
+giant_take_spin(void)
+{
+    while (__atomic_exchange_n(&giant_held, 1, __ATOMIC_ACQUIRE))
+        arch_cpu_relax();
+}
+
 /* Sleep from inside a syscall: drop the giant lock before parking so the task
  * that will wake us (or that we are waiting on) can take it, then reacquire on
  * the way out. A plain task_block/task_yield here would keep the lock held
@@ -878,6 +929,76 @@ lx_block(void)
     giant_unlock();
     task_block();
     giant_lock();
+}
+
+#define WAIT_POLL ((void *)1)
+
+/* Park the running thread on chan until another thread calls lx_wake_chan(chan)
+ * (or a signal arrives). Guarded by the giant lock. */
+static void
+lx_sleep_on(void *chan)
+{
+    lproc_cur->wait_chan = chan;
+    lx_block();
+    lproc_cur->wait_chan = NULL;
+}
+
+static void
+lx_wake_chan(void *chan)
+{
+    for (int i = 0; i < LINUX_NPROC; i++) {
+        struct lproc *p = &procs[i];
+        if (p->used && (p->wait_chan == chan || p->wait_chan == WAIT_POLL))
+            task_wake(p->task_id);
+    }
+}
+
+/* Own an open-file description's cursor across a 9P transfer, which drops the
+ * giant lock: processes sharing the description (a fork's inherited stdout)
+ * must not read or write at the same offset. The caller holds the giant lock
+ * and a reference on of. */
+static void
+of_lock(struct ofile *of)
+{
+    while (of->busy) {
+        of->nwait++;
+        lx_sleep_on(of);
+        of->nwait--;
+    }
+    of->busy = 1;
+}
+
+static void
+of_unlock(struct ofile *of)
+{
+    of->busy = 0;
+    if (of->nwait)
+        lx_wake_chan(of);
+}
+
+static void lx_yield(void);
+
+/* Block a poll/select/epoll waiter: sleep on WAIT_POLL when waiting
+ * indefinitely or when the host timer can wake us at timeout_ms; fall back to
+ * yielding for a finite timeout when no host timer is configured. */
+static void
+lx_poll_wait(long timeout_ms)
+{
+    if (timeout_ms < 0) {
+        lx_sleep_on(WAIT_POLL);
+        return;
+    }
+    uint64_t hz = boot_timer_hz();
+    if (hz == 0) {
+        lx_yield();
+        return;
+    }
+    uint64_t ticks = ((uint64_t)timeout_ms * hz + 999ULL) / 1000ULL;
+    if (ticks == 0)
+        ticks = 1;
+    lproc_cur->sleep_deadline = boot_timer_ticks() + ticks;
+    lx_sleep_on(WAIT_POLL);
+    lproc_cur->sleep_deadline = 0;
 }
 
 /* Yields since any syscall last completed. A syscall that finishes resets it
@@ -1104,6 +1225,10 @@ do_brk(uint64_t want)
     return (long)brk_cur;
 }
 
+/* Defined with the fid pool below; pinned across 9P data transfers. */
+static void p9_pin(uint32_t fid);
+static void p9_unpin(uint32_t fid);
+
 /* Copy [off, off+len) of the file open on fd into guest VAs [va, va+len). The
  * writes fault each page in via pf_handle (a zeroed frame), so the tail of the
  * last page past end-of-file is already zero: that is the implicit .bss fill a
@@ -1122,7 +1247,11 @@ mmap_fill(long fd, uint64_t va, uint64_t off, uint64_t len)
         for (uint64_t i = 0; i < len && off + i < rf->len; i++)
             dst[i] = rf->data[off + i];
     } else {
-        uint64_t done = 0;              /* 9P bundle file */
+        uint64_t done = 0;              /* 9P bundle file: pin the fid across
+                                         * the transfers (each drops the giant
+                                         * lock around its doorbell) so a
+                                         * concurrent close cannot clunk it */
+        p9_pin(f->p9fid);
         while (done < len) {
             long n = p9_read(f->p9fid, off + done, dst + done,
                              (uint32_t)(len - done));
@@ -1130,6 +1259,7 @@ mmap_fill(long fd, uint64_t va, uint64_t off, uint64_t len)
                 break;                  /* short read: the rest stays zero */
             done += (uint64_t)n;
         }
+        p9_unpin(f->p9fid);
     }
     /* These bytes are often the text of a shared library the dynamic linker just
      * mapped file-backed. On a non-coherent-icache arch (HVF/Apple Silicon) the
@@ -1303,19 +1433,57 @@ fd_alloc(void)
  * gfidref so dup and fork can share one fid (one server-side file, hence one
  * shared read offset, as fork semantics want) and it is clunked only when the
  * last fd across all processes closes. Index into gfidref is (fid - FID_BASE). */
-#define GFID_MAX 128                    /* concurrent 9P-backed opens; the host
+#define GFID_MAX 1024                   /* concurrent 9P-backed opens; the host
                                          * server (P9_MAXFID) must cover this
                                          * plus the interp and scratch fids */
 static uint8_t gfidref[GFID_MAX];
 
-/* A free pool fid (count 0), or 0 if the pool is exhausted. */
+/* A free pool fid, reserved (count 1) for the caller, or 0 if the pool is
+ * exhausted. The reservation is the caller's first reference: a successful
+ * open keeps it as the fd's reference, and any other outcome must release it
+ * with fid_release after clunking. Reserving at allocation matters now that
+ * data transfers drop the giant lock mid-operation: no other open can be
+ * handed the same fid in that window. */
 static uint32_t
 fid_alloc(void)
 {
     for (int i = 0; i < GFID_MAX; i++)
-        if (gfidref[i] == 0)
+        if (gfidref[i] == 0) {
+            gfidref[i] = 1;
             return LINUX_FID_BASE + (uint32_t)i;
+        }
     return 0;
+}
+
+/* Drop a fid's reservation/reference without clunking (the caller clunks
+ * separately, or the server already did, as Tremove does). */
+static void
+fid_release(uint32_t fid)
+{
+    if (fid >= LINUX_FID_BASE && fid < LINUX_FID_BASE + GFID_MAX)
+        gfidref[fid - LINUX_FID_BASE] = 0;
+}
+
+/* Pin a pool fid across a data transfer that drops the giant lock: a
+ * concurrent close drops its own reference but cannot clunk the fid while
+ * the pin is held. p9_unpin drops the pin, clunking if it was the last
+ * reference. Both are called with the giant lock held; fids outside the
+ * pool (the boot loader's LINUX_FID) are not pinned. */
+static void
+p9_pin(uint32_t fid)
+{
+    if (fid >= LINUX_FID_BASE && fid < LINUX_FID_BASE + GFID_MAX)
+        gfidref[fid - LINUX_FID_BASE]++;
+}
+
+static void
+p9_unpin(uint32_t fid)
+{
+    if (fid < LINUX_FID_BASE || fid >= LINUX_FID_BASE + GFID_MAX)
+        return;
+    uint32_t slot = fid - LINUX_FID_BASE;
+    if (gfidref[slot] && --gfidref[slot] == 0)
+        p9_clunk(fid);
 }
 
 /* Copy src into fd slot dst, taking a reference on whatever backs it so a later
@@ -1524,6 +1692,32 @@ dev_write(int kind, const char *buf, unsigned long len)
     }
 }
 
+/* The /dev kind that implements a character device number, or 0 for one this
+ * kernel has no driver for. Lets a node an image carries under any name work. */
+static int
+dev_of_rdev(uint32_t rdev)
+{
+    switch (rdev) {
+    case P9_MKDEV(1, 3): return DEV_NULL;
+    case P9_MKDEV(1, 5): return DEV_ZERO;
+    case P9_MKDEV(1, 7): return DEV_FULL;
+    case P9_MKDEV(1, 8): return DEV_RANDOM;
+    case P9_MKDEV(1, 9): return DEV_URANDOM;
+    case P9_MKDEV(5, 0): return DEV_TTY;
+    case P9_MKDEV(5, 1): return DEV_CONSOLE;
+    default:             return 0;
+    }
+}
+
+/* Open a special file served over 9P. Devices are implemented here, never by
+ * the host. A fifo has no rendezvous behind it and a socket cannot be opened. */
+static long
+open_special(const struct p9_stat *st, long flags)
+{
+    int kind = st->ftype == P9_FT_CHR ? dev_of_rdev(st->rdev) : 0;
+    return kind ? open_dev(kind, flags) : -LERR_NXIO;
+}
+
 static int
 ramfs_find(const char *name)
 {
@@ -1570,6 +1764,37 @@ under_rw_mount(const char *key)
             return 1;
     }
     return 0;
+}
+
+/* True when key sits under an immutable content-addressed bundle mount
+ * (signaled out-of-band in jotun_bootinfo, never on the 9P2000.L wire). */
+static int
+key_under_prefix(const char *key, const char *pref)
+{
+    if (*key == '/')
+        key++;
+    if (*pref == '/')
+        pref++;
+    size_t l = strlen(pref);
+    return l > 0 && strncmp(key, pref, l) == 0 && (key[l] == 0 || key[l] == '/');
+}
+
+static int
+under_imm_mount(const char *key)
+{
+    if (key_under_prefix(key, "/net"))
+        return 0;
+    for (int i = 0; i < boot_nimmmount(); i++) {
+        const char *p = boot_immmount(i);
+        if (p && key_under_prefix(key, p))
+            return 1;
+    }
+    for (int i = 0; i < boot_nmutmount(); i++) {
+        const char *p = boot_mutmount(i);
+        if (p && key_under_prefix(key, p))
+            return 0;
+    }
+    return boot_imm_root();
 }
 
 /* Follow an overlay symlink at the final path component. If key names an
@@ -1845,6 +2070,8 @@ pipe_read(struct lpipe *p, void *buf, unsigned long count)
         p->head = (p->head + 1) % PIPE_CAP;
         p->count--;
     }
+    if (n > 0)
+        lx_wake_chan(p);
     return (long)n;                     /* 0 when empty: no blocking here */
 }
 
@@ -1859,6 +2086,8 @@ pipe_write(struct lpipe *p, const void *buf, unsigned long count)
         p->buf[tail] = in[n++];
         p->count++;
     }
+    if (n > 0)
+        lx_wake_chan(p);
     return (long)n;                     /* short write when the ring fills */
 }
 
@@ -2057,28 +2286,37 @@ open_9p_write(const char *key, long flags, long mode)
 
     if (exists && isdir9) {
         p9_clunk(p9fid);
+        fid_release(p9fid);
         return -LERR_ISDIR;
     }
     if (exists) {
         if (flags & O_EXCL) {
             p9_clunk(p9fid);
+            fid_release(p9fid);
             return -LERR_EXIST;
         }
         uint32_t mode = P9_O_RDWR | ((flags & O_TRUNC) ? P9_O_TRUNC : 0u);
         if (p9_open_mode(p9fid, mode) != 0) {
             p9_clunk(p9fid);
+            fid_release(p9fid);
             return -LERR_ACCES;
         }
         if (flags & O_TRUNC)
             size = 0;
     } else {
-        if (!(flags & O_CREAT))
+        if (!(flags & O_CREAT)) {
+            p9_clunk(p9fid);
+            fid_release(p9fid);
             return -LERR_NOENT;
+        }
         /* The failed walk left p9fid unallocated server-side, so reuse it to
          * walk the parent directory, then create the leaf (Tcreate leaves the
          * fid on the new file, open for writing). */
-        if (ns_walk(parent, p9fid) != 0)
+        if (ns_walk(parent, p9fid) != 0) {
+            p9_clunk(p9fid);
+            fid_release(p9fid);
             return -LERR_NOENT;
+        }
         /* Honor the caller's mode (masked to permission bits) so an executable
          * created here, which the linker opens 0777, keeps its execute bits on
          * the host. Fall back to 0644 when the caller passed no mode. */
@@ -2087,6 +2325,7 @@ open_9p_write(const char *key, long flags, long mode)
             perm = 0644;
         if (p9_create(p9fid, leaf, perm) != 0) {
             p9_clunk(p9fid);
+            fid_release(p9fid);
             return -LERR_ACCES;
         }
         size = 0;
@@ -2095,6 +2334,7 @@ open_9p_write(const char *key, long flags, long mode)
     struct ofile *of = ofile_alloc();
     if (!of) {
         p9_clunk(p9fid);
+        fid_release(p9fid);
         return -LERR_NOMEM;
     }
     memset(&fds[fd], 0, sizeof fds[fd]);
@@ -2130,13 +2370,18 @@ create_9p_dir(const char *key)
     uint32_t fid = fid_alloc();
     if (fid == 0)
         return -LERR_NOMEM;
-    if (ns_walk(parent, fid) != 0)
-        return -LERR_NOENT;
-    if (p9_create(fid, leaf, P9_DMDIR | 0755) != 0) {
+    if (ns_walk(parent, fid) != 0) {
         p9_clunk(fid);
+        fid_release(fid);
+        return -LERR_NOENT;
+    }
+    if (p9_mkdir(fid, leaf, 0755) != 0) {
+        p9_clunk(fid);
+        fid_release(fid);
         return -LERR_ACCES;
     }
     p9_clunk(fid);
+    fid_release(fid);
     return 0;
 }
 
@@ -2152,11 +2397,14 @@ remove_9p(const char *key)
     uint32_t fid = fid_alloc();
     if (fid == 0)
         return -LERR_NOMEM;
-    if (ns_walk(key, fid) != 0)
+    if (ns_walk(key, fid) != 0) {
+        p9_clunk(fid);
+        fid_release(fid);
         return -LERR_NOENT;
-    if (p9_remove(fid) != 0)
-        return -LERR_ACCES;
-    return 0;
+    }
+    long rc = p9_remove(fid) == 0 ? 0 : -LERR_ACCES;   /* Tremove clunks */
+    fid_release(fid);
+    return rc;
 }
 
 /* Split a normalized key into its parent directory and leaf name. parent is
@@ -2193,20 +2441,56 @@ rename_9p(const char *oldkey, const char *newkey)
     uint32_t of = fid_alloc();
     if (of == 0)
         return -LERR_NOMEM;
-    if (ns_walk(oparent, of) != 0)      /* ns_walk releases the fid on failure */
+    if (ns_walk(oparent, of) != 0) {     /* ns_walk releases the fid on failure */
+        p9_clunk(of);
+        fid_release(of);
         return -LERR_NOENT;
+    }
     uint32_t nf = fid_alloc();
     if (nf == 0) {
         p9_clunk(of);
+        fid_release(of);
         return -LERR_NOMEM;
     }
     if (ns_walk(nparent, nf) != 0) {
         p9_clunk(of);
+        fid_release(of);
+        p9_clunk(nf);
+        fid_release(nf);
         return -LERR_NOENT;
     }
     long rc = p9_rename(of, nf, oleaf, nleaf) == 0 ? 0 : -LERR_XDEV;
     p9_clunk(of);
+    fid_release(of);
     p9_clunk(nf);
+    fid_release(nf);
+    return rc;
+}
+
+/* Walk key's 9P entry into fid without following a symlink in the last place.
+ * Returns 0 with the fid held, or -1 with it released. */
+static int
+lwalk_9p(const char *key, uint32_t fid)
+{
+    return ns_lwalk(key, fid);
+}
+
+/* Stat key's 9P entry, following a final symlink or not. Returns 0 or -1. The
+ * overlay, /dev, and socket names are the caller's to check first. */
+static int
+stat_9p(const char *key, int follow, struct p9_stat *st)
+{
+    uint32_t fid = fid_alloc();          /* reserved pool fid: concurrent stats
+                                          * must not share a scratch fid now
+                                          * that transfers drop the giant lock */
+    if (fid == 0)
+        return -1;
+
+    int rc = -1;
+    if ((follow ? ns_walk(key, fid) : lwalk_9p(key, fid)) == 0)
+        rc = p9_stat(fid, st);
+    p9_clunk(fid);
+    fid_release(fid);
     return rc;
 }
 
@@ -2233,6 +2517,19 @@ do_open(const char *path, long flags, long mode)
 
     int ri = ramfs_find(key);               /* overlay entry (file or dir) */
     int is_ovl_dir = (ri >= 0 && ramfs[ri].is_dir);
+
+    /* A special file in the image, checked before the write path so that writing
+     * to a device reaches the device rather than an overlay file over it. */
+    if (ri < 0 && (writing || (flags & (O_CREAT | O_NOFOLLOW)))) {
+        struct p9_stat st;
+        if (stat_9p(key, !(flags & O_NOFOLLOW), &st) == 0 && st.ftype) {
+            if ((flags & O_CREAT) && (flags & O_EXCL))
+                return -LERR_EXIST;
+            if (st.ftype == P9_FT_LNK)
+                return -LERR_LOOP;
+            return open_special(&st, flags);
+        }
+    }
 
     /* Writing or creating a plain file lands in the writable overlay. */
     if (writing || (flags & O_CREAT)) {
@@ -2272,6 +2569,11 @@ do_open(const char *path, long flags, long mode)
     if (ns_walk(key, p9fid) == 0) {
         struct p9_stat st;
         if (p9_stat(p9fid, &st) == 0) {
+            if (st.ftype) {
+                p9_clunk(p9fid);
+                fid_release(p9fid);
+                return open_special(&st, flags);
+            }
             have9 = 1;
             isdir9 = (st.qid.type & P9_QTDIR) != 0;
             size = st.length;
@@ -2283,16 +2585,19 @@ do_open(const char *path, long flags, long mode)
 
     if (!isdir && !have9) {
         p9_clunk(p9fid);
+        fid_release(p9fid);
         return -LERR_NOENT;
     }
     if ((flags & O_DIRECTORY) && !isdir) {
         p9_clunk(p9fid);
+        fid_release(p9fid);
         return -LERR_NOTDIR;
     }
 
     struct ofile *of = ofile_alloc();
     if (!of) {
         p9_clunk(p9fid);
+        fid_release(p9fid);
         return -LERR_NOMEM;
     }
     memset(&fds[fd], 0, sizeof fds[fd]);
@@ -2307,14 +2612,18 @@ do_open(const char *path, long flags, long mode)
     if (have9 && (!isdir || isdir9)) {
         if (p9_open(p9fid) != 0) {
             p9_clunk(p9fid);
+            fid_release(p9fid);
             fds[fd].used = 0;
             ofile_unref(of);
             return -LERR_ACCES;
         }
+        if (!isdir && under_imm_mount(key))
+            p9_fid_set_immutable(p9fid);
         fds[fd].p9fid = p9fid;
         gfidref[p9fid - LINUX_FID_BASE] = 1;
     } else {
         p9_clunk(p9fid);
+        fid_release(p9fid);
     }
     if (isdir)
         fd_set_dir(&fds[fd], key);
@@ -2376,7 +2685,7 @@ do_poll(uint64_t ufds, uint64_t nfds, long timeout_ms)
 
     uint64_t deadline = 0;
     if (timeout_ms > 0)
-        deadline = arch_cycles() + (uint64_t)timeout_ms * 1000000ULL;
+        deadline = guest_mono_ns() + (uint64_t)timeout_ms * 1000000ULL;
 
     long ready;
     int interrupted = 0;
@@ -2394,9 +2703,9 @@ do_poll(uint64_t ufds, uint64_t nfds, long timeout_ms)
         }
         if (ready > 0 || timeout_ms == 0)
             break;
-        if (timeout_ms > 0 && arch_cycles() >= deadline)
+        if (timeout_ms > 0 && guest_mono_ns() >= deadline)
             break;                      /* timed out with nothing ready */
-        lx_yield();                     /* let a peer make a descriptor ready */
+        lx_poll_wait(timeout_ms);       /* block until a descriptor or timer wakes us */
         signal_killpoint();             /* a fatal signal unblocks and terminates */
         if (signal_deliverable()) {     /* a caught signal: run its handler */
             interrupted = 1;
@@ -2506,7 +2815,7 @@ do_select(int nfds, uint64_t rp, uint64_t wp, uint64_t ep, long timeout_ms)
 
     uint64_t deadline = 0;
     if (timeout_ms > 0)
-        deadline = arch_cycles() + (uint64_t)timeout_ms * 1000000ULL;
+        deadline = guest_mono_ns() + (uint64_t)timeout_ms * 1000000ULL;
     long ready;
     int interrupted = 0;
     for (;;) {
@@ -2518,9 +2827,9 @@ do_select(int nfds, uint64_t rp, uint64_t wp, uint64_t ep, long timeout_ms)
         }
         if (ready > 0 || timeout_ms == 0)
             break;
-        if (timeout_ms > 0 && arch_cycles() >= deadline)
+        if (timeout_ms > 0 && guest_mono_ns() >= deadline)
             break;
-        lx_yield();                     /* let a peer make a descriptor ready */
+        lx_poll_wait(timeout_ms);       /* block until a descriptor or timer wakes us */
         signal_killpoint();
         if (signal_deliverable()) {     /* a caught signal interrupts the wait */
             interrupted = 1;
@@ -2794,7 +3103,7 @@ do_epoll_wait(long epfd, uint64_t uevents, long maxevents, long timeout_ms)
 
     uint64_t deadline = 0;
     if (timeout_ms > 0)
-        deadline = arch_cycles() + (uint64_t)timeout_ms * 1000000ULL;
+        deadline = guest_mono_ns() + (uint64_t)timeout_ms * 1000000ULL;
 
     int interrupted = 0;
     int n;
@@ -2802,9 +3111,9 @@ do_epoll_wait(long epfd, uint64_t uevents, long maxevents, long timeout_ms)
         n = ep_scan(ep, evs, (int)maxevents);
         if (n > 0 || timeout_ms == 0)
             break;
-        if (timeout_ms > 0 && arch_cycles() >= deadline)
+        if (timeout_ms > 0 && guest_mono_ns() >= deadline)
             break;                      /* timed out with nothing ready */
-        lx_yield();                     /* let a peer make a descriptor ready */
+        lx_poll_wait(timeout_ms);       /* block until a descriptor or timer wakes us */
         signal_killpoint();
         if (signal_deliverable()) {
             interrupted = 1;
@@ -2893,13 +3202,14 @@ eventfd_read(struct lfd *f, void *buf, unsigned long count)
     while (e->count == 0) {
         if (f->oflags & O_NONBLOCK)
             return -LERR_AGAIN;
-        lx_yield();                     /* empty: let a writer post to it */
+        lx_sleep_on(e);                 /* empty: wait for a writer */
         signal_killpoint();
         if (signal_deliverable())
             return -LERR_RESTARTSYS;
     }
     uint64_t v = e->semaphore ? 1 : e->count;
     e->count = e->semaphore ? e->count - 1 : 0;
+    lx_wake_chan(e);
     memcpy(buf, &v, sizeof v);
     return (long)sizeof v;
 }
@@ -2921,12 +3231,13 @@ eventfd_write(struct lfd *f, const void *buf, unsigned long count)
     while (e->count + add > EVENTFD_MAXVAL) {
         if (f->oflags & O_NONBLOCK)
             return -LERR_AGAIN;
-        lx_yield();                     /* full: let a reader drain it */
+        lx_sleep_on(e);                 /* full: wait for a reader */
         signal_killpoint();
         if (signal_deliverable())
             return -LERR_RESTARTSYS;
     }
     e->count += add;
+    lx_wake_chan(e);
     return (long)sizeof add;
 }
 
@@ -3023,12 +3334,43 @@ static struct linux_winsize con_ws = { 24, 80, 0, 0 };
  * races in is caught by the next hook, which task_wake records as pending. */
 static volatile int con_waiting[TASK_MAX];
 
+#define CON_INJ_SIZE 256u
+static uint8_t  con_inj_buf[CON_INJ_SIZE];
+static unsigned con_inj_head;
+static unsigned con_inj_tail;
+
 static void
 con_wake_waiters(void)
 {
     for (int i = 0; i < TASK_MAX; i++)
         if (con_waiting[i])
             task_wake(i);
+}
+
+void
+con_input_push(uint8_t c)
+{
+    unsigned h = __atomic_load_n(&con_inj_head, __ATOMIC_RELAXED);
+    unsigned t = __atomic_load_n(&con_inj_tail, __ATOMIC_ACQUIRE);
+    if (h - t < CON_INJ_SIZE) {
+        con_inj_buf[h % CON_INJ_SIZE] = c;
+        __atomic_store_n(&con_inj_head, h + 1, __ATOMIC_RELEASE);
+    }
+    con_interactive = 1;
+    con_wake_waiters();
+}
+
+static int
+con_getc_any(void)
+{
+    unsigned t = __atomic_load_n(&con_inj_tail, __ATOMIC_RELAXED);
+    unsigned h = __atomic_load_n(&con_inj_head, __ATOMIC_ACQUIRE);
+    if (t != h) {
+        int c = (int)con_inj_buf[t % CON_INJ_SIZE];
+        __atomic_store_n(&con_inj_tail, t + 1, __ATOMIC_RELEASE);
+        return c;
+    }
+    return con_raw_getc();
 }
 
 /* Default the console to a cooked tty: CR to NL on input, output post-processed
@@ -3060,7 +3402,7 @@ con_getc_blocking(void)
 
     __atomic_store_n(&con_waiting[me], 1, __ATOMIC_SEQ_CST);
     for (;;) {
-        int c = con_raw_getc();
+        int c = con_getc_any();
         if (c >= 0) {
             __atomic_store_n(&con_waiting[me], 0, __ATOMIC_SEQ_CST);
             return c;
@@ -3096,7 +3438,7 @@ con_read_raw(char *buf, unsigned long n)
     buf[got++] = (char)c;
     con_echo((char)c);
     while (got < n) {
-        c = con_raw_getc();
+        c = con_getc_any();
         if (c < 0)
             break;
         buf[got++] = (char)c;
@@ -3156,6 +3498,8 @@ con_read_canon(char *buf, unsigned long n)
 /* Service an ioctl on the console. Returns 0 (or a negative error) when the
  * request is a tty request, or -LERR_NOTTY when it is not, so a non-interactive
  * console and unknown requests behave as a non-tty. */
+static int con_fg_pgrp = 1;
+
 static long
 con_ioctl(unsigned long req, uint64_t arg)
 {
@@ -3174,8 +3518,17 @@ con_ioctl(unsigned long req, uint64_t arg)
         return copy_to_user(arg, &con_ws, sizeof con_ws) < 0
             ? -LERR_FAULT : 0;
     case T_TIOCGPGRP:
-    case T_TIOCSPGRP:
-        return 0;                   /* no job control: accept and ignore */
+        return copy_to_user(arg, &con_fg_pgrp, sizeof con_fg_pgrp) < 0
+            ? -LERR_FAULT : 0;
+    case T_TIOCSPGRP: {
+        int pg = 0;
+        if (copy_from_user(&pg, arg, sizeof pg) < 0)
+            return -LERR_FAULT;
+        if (pg <= 0)
+            return -LERR_INVAL;
+        con_fg_pgrp = pg;
+        return 0;
+    }
     default:
         return -LERR_NOTTY;
     }
@@ -3207,7 +3560,7 @@ static long pipe_fd_read(struct lfd *f, void *buf, unsigned long count)
         return -LERR_BADF;
     struct lpipe *p = &pipes[f->pidx];
     while (p->count == 0 && p->writers > 0) {
-        lx_yield();
+        lx_sleep_on(p);
         signal_killpoint();
         if (signal_deliverable())
             return -LERR_RESTARTSYS;
@@ -3233,7 +3586,7 @@ static long pipe_fd_write(struct lfd *f, const void *buf, unsigned long len)
         long n = pipe_write(p, (const uint8_t *)buf + done, len - done);
         done += (unsigned long)n;
         if (done < len)
-            lx_yield();
+            lx_sleep_on(p);
         signal_killpoint();
     }
     return (long)done;
@@ -3265,6 +3618,7 @@ static void pipe_close(struct lfd *f)
     struct lpipe *p = &pipes[f->pidx];
     if (f->wr && p->writers > 0) p->writers--;
     else if (!f->wr && p->readers > 0) p->readers--;
+    lx_wake_chan(p);
     if (p->readers == 0 && p->writers == 0) {
         kfree(p->buf);
         p->buf = NULL;
@@ -3288,8 +3642,11 @@ static long ram_write(struct lfd *f, const void *buf, unsigned long len)
 {
     struct ramfile *rf = &ramfs[f->ridx];
     uint64_t end = f->of->pos + len;
-    if (end > RAMFS_FILE_MAX || ramfs_grow(rf, (uint32_t)end) < 0)
+    if (end < f->of->pos || end > RAMFS_FILE_MAX ||
+        ramfs_grow(rf, (uint32_t)end) < 0)
         return -LERR_NOMEM;
+    if (f->of->pos > rf->len)
+        memset(rf->data + rf->len, 0, (size_t)(f->of->pos - rf->len));
     memcpy(rf->data + f->of->pos, buf, len);
     f->of->pos += len;
     if (f->of->pos > rf->len)
@@ -3315,36 +3672,74 @@ static long p9_fd_read(struct lfd *f, void *buf, unsigned long count)
     /* Fill the whole request from successive 9P chunks (each capped by the
      * transport msize), stopping at EOF. A regular file on Linux returns the
      * full count in one read(), and tools such as the kernel's fixdep assume
-     * that, so a single short chunk would break them. */
+     * that, so a single short chunk would break them. The fid and ofile are
+     * pinned across the loop: each chunk drops the giant lock around its
+     * doorbell, and a concurrent close must not clunk the fid or recycle
+     * the ofile underneath us. */
+    struct ofile *of = f->of;
+    uint32_t fid = f->p9fid;
+    p9_pin(fid);
+    if (of) {
+        of->nref++;
+        of_lock(of);
+    }
+    uint64_t pos = of ? of->pos : 0;
     unsigned long done = 0;
-    while (done < count) {
-        long n = p9_read(f->p9fid, f->of->pos, (char *)buf + done,
+    long rc;
+    for (;;) {
+        if (done >= count) {
+            rc = (long)done;
+            break;
+        }
+        long n = p9_read(fid, pos, (char *)buf + done,
                          (uint32_t)(count - done));
-        if (n < 0)
-            return done ? (long)done : -LERR_INVAL;
-        if (n == 0)
-            break;                      /* EOF */
-        f->of->pos += (uint64_t)n;
+        if (n < 0) {
+            rc = done ? (long)done : -LERR_INVAL;
+            break;
+        }
+        if (n == 0) {
+            rc = (long)done;            /* EOF */
+            break;
+        }
+        pos += (uint64_t)n;
         done += (unsigned long)n;
     }
-    return (long)done;
+    if (of) {
+        of->pos = pos;
+        of_unlock(of);
+        ofile_unref(of);
+    }
+    p9_unpin(fid);
+    return rc;
 }
 static long p9_fd_write(struct lfd *f, const void *buf, unsigned long len)
 {
     if (!f->is9w)
         return -LERR_BADF;              /* a read-only bundle file */
+    struct ofile *of = f->of;           /* pinned as in p9_fd_read */
+    uint32_t fid = f->p9fid;
+    p9_pin(fid);
+    if (of) {
+        of->nref++;
+        of_lock(of);
+    }
+    uint64_t pos = of ? of->pos : 0;
     unsigned long done = 0;
     while (done < len) {
-        long n = p9_write(f->p9fid, f->of->pos + done,
-                          (const char *)buf + done, (uint32_t)(len - done));
+        long n = p9_write(fid, pos, (const char *)buf + done,
+                          (uint32_t)(len - done));
         if (n <= 0)
             break;
+        pos += (uint64_t)n;
         done += (unsigned long)n;
     }
-    if (done == 0 && len > 0)
-        return -LERR_ROFS;
-    f->of->pos += done;
-    return (long)done;
+    if (of) {
+        of->pos = pos;
+        of_unlock(of);
+        ofile_unref(of);
+    }
+    p9_unpin(fid);
+    return done == 0 && len > 0 ? -LERR_ROFS : (long)done;
 }
 static void p9_ref(struct lfd *f)
 {
@@ -3407,7 +3802,7 @@ sock_read(struct lfd *f, void *buf, unsigned long count)
             return 0;                   /* EOF */
         if (nb)
             return -LERR_AGAIN;
-        lx_yield();
+        lx_sleep_on(s);
         signal_killpoint();
         if (signal_deliverable())
             return -LERR_RESTARTSYS;
@@ -3419,6 +3814,8 @@ sock_read(struct lfd *f, void *buf, unsigned long count)
         s->head = (s->head + 1) % USOCK_BUF;
         s->count--;
     }
+    if (n > 0)
+        lx_wake_chan(s);
     return (long)n;
 }
 static long
@@ -3441,15 +3838,18 @@ sock_write(struct lfd *f, const void *buf, unsigned long count)
             return -LERR_PIPE;
         }
         struct usock *peer = &usocks[s->peer];
+        unsigned long before = done;
         while (done < count && peer->count < USOCK_BUF) {
             uint32_t tail = (peer->head + peer->count) % USOCK_BUF;
             peer->buf[tail] = in[done++];
             peer->count++;
         }
+        if (done > before)
+            lx_wake_chan(peer);
         if (done < count) {             /* peer buffer full */
             if (nb)
                 return done ? (long)done : -LERR_AGAIN;
-            lx_yield();
+            lx_sleep_on(peer);
             signal_killpoint();
             if (signal_deliverable())
                 return done ? (long)done : -LERR_RESTARTSYS;
@@ -3498,9 +3898,12 @@ sock_close(struct lfd *f)
         }
     }
     if (s->peer >= 0) {                 /* tell the peer we are gone (its read EOFs) */
-        usocks[s->peer].peer_closed = 1;
-        usocks[s->peer].peer = -1;
+        struct usock *peer = &usocks[s->peer];
+        peer->peer_closed = 1;
+        peer->peer = -1;
+        lx_wake_chan(peer);
     }
+    lx_wake_chan(s);
     s->used = 0;
 }
 
@@ -3742,6 +4145,7 @@ do_connect(long fd, uint64_t uaddr, uint64_t addrlen)
     s->peer = sv;
     L->acceptq[(L->acceptq_head + L->acceptq_n) % USOCK_BACKLOG] = sv;
     L->acceptq_n++;
+    lx_wake_chan(L);
     return 0;
 }
 
@@ -3760,7 +4164,7 @@ do_accept(long fd, uint64_t uaddr, uint64_t uaddrlen, int flags)
     while (s->acceptq_n == 0) {
         if (nb)
             return -LERR_AGAIN;
-        lx_yield();
+        lx_sleep_on(s);
         signal_killpoint();
         if (signal_deliverable())
             return -LERR_RESTARTSYS;
@@ -3825,12 +4229,16 @@ do_shutdown(long fd, int how)
     if (f->kind != FD_SOCK)
         return -LERR_NOTSOCK;
     struct usock *s = &usocks[f->sidx];
-    if (how == SHUT_RD || how == SHUT_RDWR)
+    if (how == SHUT_RD || how == SHUT_RDWR) {
         s->shut_rd = 1;
+        lx_wake_chan(s);
+    }
     if (how == SHUT_WR || how == SHUT_RDWR) {
         s->shut_wr = 1;
-        if (s->peer >= 0)
+        if (s->peer >= 0) {
             usocks[s->peer].peer_closed = 1;
+            lx_wake_chan(&usocks[s->peer]);
+        }
     }
     return 0;
 }
@@ -3899,18 +4307,29 @@ pread_core(struct lfd *f, void *buf, unsigned long count, uint64_t off)
     }
     /* Fill the whole request from successive 9P chunks, stopping at EOF, so a
      * positioned read of a regular file returns the full count as on Linux (see
-     * p9_fd_read). */
+     * p9_fd_read). The fid is pinned across the loop (see p9_fd_read). */
     unsigned long done = 0;
-    while (done < count) {
+    long rc;
+    p9_pin(f->p9fid);
+    for (;;) {
+        if (done >= count) {
+            rc = (long)done;
+            break;
+        }
         long n = p9_read(f->p9fid, off + done, (char *)buf + done,
                          (uint32_t)(count - done));
-        if (n < 0)
-            return done ? (long)done : -LERR_INVAL;
-        if (n == 0)
-            break;                      /* EOF */
+        if (n < 0) {
+            rc = done ? (long)done : -LERR_INVAL;
+            break;
+        }
+        if (n == 0) {
+            rc = (long)done;            /* EOF */
+            break;
+        }
         done += (unsigned long)n;
     }
-    return (long)done;
+    p9_unpin(f->p9fid);
+    return rc;
 }
 
 /* Positioned write from a kernel-accessible buffer, the mirror of pread_core. */
@@ -3922,8 +4341,11 @@ pwrite_core(struct lfd *f, const void *buf, unsigned long count, uint64_t off)
     if (f->kind == FD_RAM) {
         struct ramfile *rf = &ramfs[f->ridx];
         uint64_t end = off + count;
-        if (end > RAMFS_FILE_MAX || ramfs_grow(rf, (uint32_t)end) < 0)
+        if (end < off || end > RAMFS_FILE_MAX ||
+            ramfs_grow(rf, (uint32_t)end) < 0)
             return -LERR_NOMEM;
+        if (off > rf->len)
+            memset(rf->data + rf->len, 0, (size_t)(off - rf->len));
         memcpy(rf->data + off, buf, count);
         if ((uint32_t)end > rf->len)
             rf->len = (uint32_t)end;
@@ -3931,7 +4353,9 @@ pwrite_core(struct lfd *f, const void *buf, unsigned long count, uint64_t off)
         return (long)count;
     }
     if (f->is9w) {
-        unsigned long done = 0;
+        unsigned long done = 0;         /* pin the fid across the loop, as
+                                         * in pread_core */
+        p9_pin(f->p9fid);
         while (done < count) {
             long n = p9_write(f->p9fid, off + done,
                               (const char *)buf + done, (uint32_t)(count - done));
@@ -3939,6 +4363,7 @@ pwrite_core(struct lfd *f, const void *buf, unsigned long count, uint64_t off)
                 break;
             done += (unsigned long)n;
         }
+        p9_unpin(f->p9fid);
         if (done == 0 && count > 0)
             return -LERR_ROFS;
         return (long)done;
@@ -4121,10 +4546,16 @@ do_lseek(long fd, long off, long whence)
     if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
         return -LERR_INVAL;
     uint64_t end = f->kind == FD_RAM ? ramfs[f->ridx].len : f->size;
-    uint64_t base = (whence == SEEK_CUR) ? f->of->pos :
+    struct ofile *of = f->of;
+    of->nref++;
+    of_lock(of);
+    uint64_t base = (whence == SEEK_CUR) ? of->pos :
                     (whence == SEEK_END) ? end : 0;
-    f->of->pos = base + (uint64_t)off;
-    return (long)f->of->pos;
+    of->pos = base + (uint64_t)off;
+    long pos = (long)of->pos;
+    of_unlock(of);
+    ofile_unref(of);
+    return pos;
 }
 
 /* Set an overlay file's length to len, zero-filling an extension (ftruncate
@@ -4188,11 +4619,17 @@ do_truncate(const char *path, uint64_t len)
     if (ri >= 0)
         return -LERR_ISDIR;
 
-    uint32_t fid = LINUX_FID_BASE + GFID_MAX;   /* scratch, above the pool */
-    if (ns_walk(key, fid) != 0)
+    uint32_t fid = fid_alloc();
+    if (fid == 0)
+        return -LERR_NOMEM;
+    if (ns_walk(key, fid) != 0) {
+        p9_clunk(fid);
+        fid_release(fid);
         return -LERR_NOENT;
+    }
     long r = p9_truncate(fid, len) == 0 ? 0 : -LERR_INVAL;
     p9_clunk(fid);
+    fid_release(fid);
     return r;
 }
 
@@ -4221,13 +4658,22 @@ fill_stat(struct linux_stat *s, int isdir, uint64_t size, uint64_t ino,
     s->st_atime = s->st_mtime = s->st_ctime = mt;
 }
 
+/* What a 9P special file adds to its metadata. mode is 0 for a plain file, a
+ * directory, or anything not served over 9P. */
+struct special {
+    uint32_t mode;                      /* S_IFMT type and permission bits */
+    uint32_t rdev;
+};
+
 /* Resolve a normalized key's metadata (a ramfs file shadows the bundle, else
- * 9P). Returns 0 and fills the out-params, or a negative errno. Callers that
- * hold a raw userspace path use meta_path, which applies the cwd first. */
+ * 9P). Returns 0 and fills the out-params, or a negative errno. follow says
+ * whether a 9P symlink in the last place is resolved or described itself. */
 static long
-meta_key(const char *key, int *isdir, uint64_t *size, uint64_t *ino,
-         uint64_t *mtime)
+meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
+            uint64_t *ino, uint64_t *mtime, struct special *sp)
 {
+    sp->mode = 0;
+    sp->rdev = 0;
     if (mtime)
         *mtime = 0;                     /* 0 means: fall back to mtime_of_ino */
     int dk = dev_lookup(key);           /* a /dev node, or the /dev directory */
@@ -4264,20 +4710,39 @@ meta_key(const char *key, int *isdir, uint64_t *size, uint64_t *ino,
         *ino = SOCK_INO_BASE + (uint64_t)su;
         return 0;
     }
-    uint32_t fid = LINUX_FID_BASE + GFID_MAX;       /* scratch, above the pool */
-    if (ns_walk(key, fid) != 0)
-        return -LERR_NOENT;
     struct p9_stat st;
-    int ok = p9_stat(fid, &st) == 0;
-    if (ok) {
-        *isdir = (st.qid.type & P9_QTDIR) != 0;
-        *size = st.length;
-        *ino = st.qid.path;
-        if (mtime)
-            *mtime = st.mtime;          /* real host mtime, Unix seconds */
+    if (stat_9p(key, follow, &st) != 0)
+        return -LERR_NOENT;
+    *isdir = (st.qid.type & P9_QTDIR) != 0;
+    *size = st.length;
+    *ino = st.qid.path;
+    if (mtime)
+        *mtime = st.mtime;              /* real host mtime, Unix seconds */
+    if (st.ftype) {
+        sp->mode = st.ftype | (st.mode & 0777);
+        sp->rdev = st.rdev;
     }
-    p9_clunk(fid);
-    return ok ? 0 : -LERR_NOENT;
+    return 0;
+}
+
+/* The common case: links followed, special files not told apart. Callers that
+ * hold a raw userspace path use meta_path, which applies the cwd first. */
+static long
+meta_key(const char *key, int *isdir, uint64_t *size, uint64_t *ino,
+         uint64_t *mtime)
+{
+    struct special sp;
+    return meta_key_at(key, 1, isdir, size, ino, mtime, &sp);
+}
+
+/* meta_key for a call that acts on the name itself, such as unlink or rename: a
+ * final symlink is not followed, so a link counts as present even if it dangles
+ * and is never taken for the directory it points at. */
+static long
+meta_name(const char *key, int *isdir, uint64_t *size, uint64_t *ino)
+{
+    struct special sp;
+    return meta_key_at(key, 0, isdir, size, ino, NULL, &sp);
 }
 
 /* Metadata for a raw userspace path: resolve the cwd, then meta_key. */
@@ -4303,11 +4768,15 @@ do_stat_path(const char *path, struct linux_stat *out, int follow)
         follow_link_key(key, sizeof key);
     int isdir = 0;
     uint64_t size = 0, ino = 1, mtime = 0;
-    long rc = meta_key(key, &isdir, &size, &ino, &mtime);
+    struct special sp;
+    long rc = meta_key_at(key, follow, &isdir, &size, &ino, &mtime, &sp);
 
     if (rc == 0) {
         fill_stat(out, isdir, size, ino, mtime);
-        if (dev_lookup(key))
+        if (sp.mode) {
+            out->st_mode = sp.mode;
+            out->st_rdev = sp.rdev;
+        } else if (dev_lookup(key))
             out->st_mode = S_IFCHR | 0666;      /* a /dev character device */
         else if (usock_bound_key(key) >= 0)
             out->st_mode = S_IFSOCK | 0755;     /* a bound AF_UNIX socket name */
@@ -4333,7 +4802,7 @@ do_symlink(const char *target, const char *linkpath)
         return -LERR_EXIST;             /* the root always exists */
     int isdir;
     uint64_t sz, ino;
-    if (meta_key(key, &isdir, &sz, &ino, NULL) == 0)
+    if (meta_name(key, &isdir, &sz, &ino) == 0)
         return -LERR_EXIST;             /* overlay entry or bundle name taken */
     int ri = ramfs_create(key, 0);
     if (ri < 0)
@@ -4349,8 +4818,7 @@ do_symlink(const char *target, const char *linkpath)
     return 0;
 }
 
-/* readlink: copy an overlay symlink's stored target into the user buffer,
- * truncated to bufsiz (no terminator, as Linux specifies). Returns the byte
+/* readlink: copy a symlink's stored target into the user buffer, truncated to bufsiz (no terminator, as Linux specifies). Returns the byte
  * count, -LERR_INVAL for a non-symlink, or -LERR_NOENT if nothing resolves. */
 static long
 do_readlink(const char *path, char *ubuf, long bufsiz)
@@ -4360,8 +4828,35 @@ do_readlink(const char *path, char *ubuf, long bufsiz)
     char key[RAMFS_NAME];
     resolve_path(path, key, sizeof key);
     int ri = ramfs_find(key);
-    if (ri < 0)
-        return -LERR_NOENT;             /* bundle entries are never symlinks */
+    if (ri < 0) {
+        int isdir;
+        uint64_t size, ino;
+        struct special sp;
+        long rc = meta_key_at(key, 0, &isdir, &size, &ino, NULL, &sp);
+        if (rc != 0)
+            return rc;
+        if ((sp.mode & P9_FT_MASK) != P9_FT_LNK)
+            return -LERR_INVAL;
+
+        char target[UPATH_MAX];
+        uint32_t fid = fid_alloc();
+        if (fid == 0)
+            return -LERR_NOMEM;
+        if (lwalk_9p(key, fid) != 0) {
+            fid_release(fid);           /* lwalk_9p clunked on its failure */
+            return -LERR_NOENT;
+        }
+        long n = p9_readlink(fid, target, sizeof target);
+        p9_clunk(fid);
+        fid_release(fid);
+        if (n < 0)
+            return -LERR_NOENT;
+        if (n > bufsiz)
+            n = bufsiz;
+        if (copy_to_user((uint64_t)(uintptr_t)ubuf, target, (size_t)n) != 0)
+            return -LERR_FAULT;
+        return n;
+    }
     if (!ramfs[ri].is_link)
         return -LERR_INVAL;
     uint32_t n = ramfs[ri].len;
@@ -4384,7 +4879,7 @@ do_mkdir(const char *path)
         return -LERR_EXIST;             /* the root always exists */
     int isdir;
     uint64_t sz, ino;
-    if (meta_key(key, &isdir, &sz, &ino, NULL) == 0)
+    if (meta_name(key, &isdir, &sz, &ino) == 0)
         return -LERR_EXIST;
     if (under_rw_mount(key))            /* land the directory on the host */
         return create_9p_dir(key);
@@ -4411,7 +4906,7 @@ do_rmdir(const char *path)
     }
     int isdir;
     uint64_t sz, ino;
-    if (meta_key(key, &isdir, &sz, &ino, NULL) != 0)
+    if (meta_name(key, &isdir, &sz, &ino) != 0)
         return -LERR_NOENT;
     if (!isdir)
         return -LERR_NOTDIR;
@@ -4448,7 +4943,7 @@ do_rename(const char *oldp, const char *newp)
     if (ri < 0) {
         int isdir;
         uint64_t sz, ino;
-        if (meta_key(ok, &isdir, &sz, &ino, NULL) == 0) {
+        if (meta_name(ok, &isdir, &sz, &ino) == 0) {
             /* The source is on a backend, not the overlay. If both paths are on a
              * writable host mount, rename there over 9P; otherwise it is a move
              * off a read-only mount, which cannot be done. */
@@ -4543,6 +5038,7 @@ do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
 {
     int isdir = 0, islink = 0, ischar = 0, issock = 0;
     uint64_t size = 0, ino = 1, mtime = 0;
+    struct special sp = { 0, 0 };
 
     if (!user_ok((uint64_t)(uintptr_t)out, sizeof *out))
         return -LERR_FAULT;
@@ -4551,7 +5047,8 @@ do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
         resolve_path(path, key, sizeof key);
         if (!(flags & AT_SYMLINK_NOFOLLOW))
             follow_link_key(key, sizeof key);
-        long rc = meta_key(key, &isdir, &size, &ino, &mtime);
+        long rc = meta_key_at(key, !(flags & AT_SYMLINK_NOFOLLOW), &isdir, &size,
+                              &ino, &mtime, &sp);
         if (rc != 0)
             return rc;
         ischar = dev_lookup(key) != 0;
@@ -4582,7 +5079,11 @@ do_statx(long dirfd, const char *path, long flags, struct linux_statx *out)
         return -LERR_NOENT;
     }
     fill_statx(out, isdir, size, ino, mtime);
-    if (ischar)
+    if (sp.mode) {
+        out->stx_mode = (uint16_t)sp.mode;
+        out->stx_rdev_major = (sp.rdev >> 8) & P9_MAJOR_MAX;
+        out->stx_rdev_minor = (sp.rdev & 0xff) | ((sp.rdev >> 12) & 0xfff00);
+    } else if (ischar)
         out->stx_mode = S_IFCHR | 0666;
     else if (issock)
         out->stx_mode = S_IFSOCK | 0755;
@@ -4672,13 +5173,22 @@ do_getdents64(long fd, void *buf, unsigned long count)
     uint8_t *out = buf;
     unsigned long used = 0;
 
-    /* Phase 1: the 9P directory stream. */
+    /* Phase 1: the 9P directory stream. The fid and ofile are pinned across
+     * the read (it drops the giant lock around its doorbell), and the cursor
+     * is owned until it has been advanced. */
     if (f->p9fid && !f->of->d9done) {
         uint8_t kbuf[4096];
-        long got = p9_readdir(f->p9fid, f->of->pos, kbuf, sizeof kbuf);
+        struct ofile *of = f->of;
+        uint32_t fid = f->p9fid;
+        of->nref++;
+        p9_pin(fid);
+        of_lock(of);
+        uint64_t pos = of->pos;
+        long got = p9_readdir(fid, pos, kbuf, sizeof kbuf);
+        long early = 0;
         if (got > 0) {
             uint32_t off = 0;
-            uint64_t next_pos = f->of->pos;
+            uint64_t next_pos = pos;
             struct p9_dirent_l e;
             while (p9_dirent_next(kbuf, (uint32_t)got, &off, &e)) {
                 unsigned long u = dirent_emit(out, used, count,
@@ -4690,12 +5200,20 @@ do_getdents64(long fd, void *buf, unsigned long count)
                 next_pos = e.offset;
             }
             if (used == 0 && off > 0)
-                return -LERR_INVAL;     /* a single entry too big for the buffer */
-            f->of->pos = next_pos;
-            if (used > 0)
-                return (long)used;      /* more 9P may remain; caller re-enters */
+                early = -LERR_INVAL;    /* a single entry too big for the buffer */
+            else {
+                of->pos = next_pos;
+                if (used > 0)
+                    early = (long)used; /* more 9P may remain; caller re-enters */
+            }
         }
-        f->of->d9done = 1;              /* 9P stream exhausted */
+        if (early == 0)
+            of->d9done = 1;             /* 9P stream exhausted */
+        of_unlock(of);
+        ofile_unref(of);
+        p9_unpin(fid);
+        if (early != 0)
+            return early;
     }
 
     /* Phase 1.5: synthetic entries. A listing of /dev yields its character
@@ -4876,6 +5394,7 @@ release_fds(struct lshared *sh)
                 pp->buf = NULL;
                 pp->used = 0;
             }
+            lx_wake_chan(pp);
         } else if (f->kind == FD_RAM) {
             ramfs_unref(f->ridx);       /* drop this process's ramfile reference */
         } else if (f->kind == FD_SOCK || f->kind == FD_EVENTFD ||
@@ -5003,6 +5522,14 @@ do_fork(void)
     csh->parent = parent->sh->pid;
     memcpy(csh->fdtab, parent->sh->fdtab, sizeof csh->fdtab);
     memcpy(csh->cwd, parent->sh->cwd, sizeof csh->cwd);
+    csh->uid = parent->sh->uid;
+    csh->euid = parent->sh->euid;
+    csh->suid = parent->sh->suid;
+    csh->gid = parent->sh->gid;
+    csh->egid = parent->sh->egid;
+    csh->sgid = parent->sh->sgid;
+    csh->pgid = parent->sh->pgid;
+    csh->sid = parent->sh->sid;
     csh->heap_brk = parent->sh->heap_brk;
     csh->heap_mmap = parent->sh->heap_mmap;
     csh->heap_mmaptop = parent->sh->heap_mmaptop;
@@ -5144,6 +5671,14 @@ do_spawn_vfork(uint64_t flags, uint64_t child_stack)
      * so its file_actions dup2/close touch only its descriptors. */
     memcpy(csh->fdtab, parent->sh->fdtab, sizeof csh->fdtab);
     memcpy(csh->cwd, parent->sh->cwd, sizeof csh->cwd);
+    csh->uid = parent->sh->uid;
+    csh->euid = parent->sh->euid;
+    csh->suid = parent->sh->suid;
+    csh->gid = parent->sh->gid;
+    csh->egid = parent->sh->egid;
+    csh->sgid = parent->sh->sgid;
+    csh->pgid = parent->sh->pgid;
+    csh->sid = parent->sh->sid;
     inherit_fds(csh);
     csh->heap_brk = parent->sh->heap_brk;
     csh->heap_mmap = parent->sh->heap_mmap;
@@ -5257,7 +5792,7 @@ do_wait4(long pid, int *status, int options)
             return -LERR_CHILD;
         if (options & LINUX_WNOHANG)
             return 0;                   /* children live but none reapable yet */
-        lx_yield();                     /* a child is still running: let it run */
+        lx_block();                     /* block until a child exits or signal arrives */
         signal_killpoint();             /* a fatal signal unblocks and terminates */
         if (signal_deliverable())       /* a caught signal (e.g. SIGCHLD handler) */
             return -LERR_RESTARTSYS;
@@ -5345,6 +5880,7 @@ do_exit(long code, int group)
      * zombie-thread drainer, which another thread reaps. */
     if (n_zombie_thr < LINUX_NPROC)
         zombie_thr[n_zombie_thr++] = t;
+    to_kernel_as();
     giant_unlock();                     /* task_exits never returns to the dispatcher */
     task_exits(NULL);
 }
@@ -5757,7 +6293,8 @@ sleep_wake_hook(void)
         struct lshared *sh = &shareds[i];
         if (sh->used && sh->itimer_real_deadline &&
             now >= sh->itimer_real_deadline) {
-            sh->sig_pending |= SIGBIT(SIGALRM);
+            __atomic_fetch_or(&sh->sig_pending, SIGBIT(SIGALRM),
+                              __ATOMIC_RELAXED);
             if (sh->itimer_real_interval)
                 sh->itimer_real_deadline += sh->itimer_real_interval;
             else
@@ -5773,8 +6310,15 @@ sleep_wake_hook(void)
 static long
 sleep_until_ns(uint64_t target_ns)
 {
-    if (boot_timer_hz() == 0)
-        return 0;                       /* no clock to wait on */
+    if (boot_timer_hz() == 0) {
+        while (guest_mono_ns() < target_ns) {
+            lx_yield();
+            signal_killpoint();
+            if (signal_deliverable())
+                return -LERR_RESTARTSYS;
+        }
+        return 0;
+    }
     uint64_t deadline = ns_to_deadline_tick(target_ns);
     if (boot_timer_ticks() >= deadline)
         return 0;                       /* already elapsed */
@@ -6161,10 +6705,13 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return 0;
     }
     case SYS_ioctl: {
-        /* A console descriptor gets the tty requests (so isatty and a shell's
-         * line-editor setup work); everything else is still "not a tty". */
+        /* A console or /dev/tty descriptor gets the tty requests (so isatty,
+         * job control, and a shell's line-editor setup work); everything else
+         * is still "not a tty". */
         struct lfd *f = fd_get(a1);
-        if (f && f->kind == FD_CON)
+        if (f && (f->kind == FD_CON ||
+                  (f->kind == FD_DEV &&
+                   (f->devno == DEV_TTY || f->devno == DEV_CONSOLE))))
             return con_ioctl((unsigned long)a2, (uint64_t)a3);
         return -LERR_NOTTY;
     }
@@ -6346,11 +6893,19 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
     case SYS_getgroups:
         return 0;                       /* no supplementary groups */
     case SYS_getpgrp:
-        return 1;                       /* a single process group */
-    case SYS_getpgid:
-        return 1;                       /* the one process group (see getpgrp) */
-    case SYS_getsid:
-        return lproc_cur->sh->pid;      /* session id is our pid (see setsid) */
+        return lproc_cur->sh->pgid;
+    case SYS_getpgid: {
+        if (a1 == 0)
+            return lproc_cur->sh->pgid;
+        struct lshared *sh = proc_by_pid((int)a1);
+        return sh ? sh->pgid : -LERR_SRCH;
+    }
+    case SYS_getsid: {
+        if (a1 == 0)
+            return lproc_cur->sh->sid;
+        struct lshared *sh = proc_by_pid((int)a1);
+        return sh ? sh->sid : -LERR_SRCH;
+    }
     case SYS_getrusage: {
         /* usage is the second argument; who (a1) is ignored. Zeroed counters:
          * no CPU-time accounting, which gcc and as query but tolerate. */
@@ -6426,24 +6981,131 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         return a2;
     }
     case SYS_getuid:
+        return (long)lproc_cur->sh->uid;
     case SYS_geteuid:
+        return (long)lproc_cur->sh->euid;
     case SYS_getgid:
+        return (long)lproc_cur->sh->gid;
     case SYS_getegid:
-        return 0;                       /* a single root-ish identity */
-    case SYS_setuid:
-    case SYS_setgid:
-    case SYS_setreuid:
-    case SYS_setregid:
-    case SYS_setresuid:
-    case SYS_setresgid:
-    case SYS_setgroups:
-    case SYS_setpgid:
-        /* One identity and one process group; a set to it succeeds, and there
-         * is nothing else to become. posix_spawn's child sets these before it
-         * execs the recipe shell. */
+        return (long)lproc_cur->sh->egid;
+    case SYS_setuid: {
+        struct lshared *sh = lproc_cur->sh;
+        uint32_t id = (uint32_t)a1;
+        if (sh->euid == 0) {
+            sh->uid = sh->euid = sh->suid = id;
+            return 0;
+        }
+        if (id == sh->uid || id == sh->suid) {
+            sh->euid = id;
+            return 0;
+        }
+        return -LERR_PERM;
+    }
+    case SYS_setgid: {
+        struct lshared *sh = lproc_cur->sh;
+        uint32_t id = (uint32_t)a1;
+        if (sh->euid == 0) {
+            sh->gid = sh->egid = sh->sgid = id;
+            return 0;
+        }
+        if (id == sh->gid || id == sh->sgid) {
+            sh->egid = id;
+            return 0;
+        }
+        return -LERR_PERM;
+    }
+    case SYS_setreuid: {
+        struct lshared *sh = lproc_cur->sh;
+        uint32_t ruid = (uint32_t)a1, euid = (uint32_t)a2;
+        if (sh->euid != 0) {
+            if (ruid != (uint32_t)-1 && ruid != sh->uid && ruid != sh->euid)
+                return -LERR_PERM;
+            if (euid != (uint32_t)-1 && euid != sh->uid && euid != sh->euid &&
+                euid != sh->suid)
+                return -LERR_PERM;
+        }
+        uint32_t old_euid = sh->euid;
+        if (ruid != (uint32_t)-1)
+            sh->uid = ruid;
+        if (euid != (uint32_t)-1)
+            sh->euid = euid;
+        if (ruid != (uint32_t)-1 ||
+            (euid != (uint32_t)-1 && euid != old_euid))
+            sh->suid = sh->euid;
         return 0;
+    }
+    case SYS_setregid: {
+        struct lshared *sh = lproc_cur->sh;
+        uint32_t rgid = (uint32_t)a1, egid = (uint32_t)a2;
+        if (sh->euid != 0) {
+            if (rgid != (uint32_t)-1 && rgid != sh->gid && rgid != sh->egid)
+                return -LERR_PERM;
+            if (egid != (uint32_t)-1 && egid != sh->gid && egid != sh->egid &&
+                egid != sh->sgid)
+                return -LERR_PERM;
+        }
+        uint32_t old_egid = sh->egid;
+        if (rgid != (uint32_t)-1)
+            sh->gid = rgid;
+        if (egid != (uint32_t)-1)
+            sh->egid = egid;
+        if (rgid != (uint32_t)-1 ||
+            (egid != (uint32_t)-1 && egid != old_egid))
+            sh->sgid = sh->egid;
+        return 0;
+    }
+    case SYS_setresuid: {
+        struct lshared *sh = lproc_cur->sh;
+        uint32_t r = (uint32_t)a1, e = (uint32_t)a2, s = (uint32_t)a3;
+        if (sh->euid != 0) {
+            if (r != (uint32_t)-1 && r != sh->uid && r != sh->euid && r != sh->suid)
+                return -LERR_PERM;
+            if (e != (uint32_t)-1 && e != sh->uid && e != sh->euid && e != sh->suid)
+                return -LERR_PERM;
+            if (s != (uint32_t)-1 && s != sh->uid && s != sh->euid && s != sh->suid)
+                return -LERR_PERM;
+        }
+        if (r != (uint32_t)-1) sh->uid = r;
+        if (e != (uint32_t)-1) sh->euid = e;
+        if (s != (uint32_t)-1) sh->suid = s;
+        return 0;
+    }
+    case SYS_setresgid: {
+        struct lshared *sh = lproc_cur->sh;
+        uint32_t r = (uint32_t)a1, e = (uint32_t)a2, s = (uint32_t)a3;
+        if (sh->euid != 0) {
+            if (r != (uint32_t)-1 && r != sh->gid && r != sh->egid && r != sh->sgid)
+                return -LERR_PERM;
+            if (e != (uint32_t)-1 && e != sh->gid && e != sh->egid && e != sh->sgid)
+                return -LERR_PERM;
+            if (s != (uint32_t)-1 && s != sh->gid && s != sh->egid && s != sh->sgid)
+                return -LERR_PERM;
+        }
+        if (r != (uint32_t)-1) sh->gid = r;
+        if (e != (uint32_t)-1) sh->egid = e;
+        if (s != (uint32_t)-1) sh->sgid = s;
+        return 0;
+    }
+    case SYS_setgroups:
+        return lproc_cur->sh->euid == 0 ? 0 : -LERR_PERM;
+    case SYS_setpgid: {
+        int pid = (int)a1;
+        int pgid = (int)a2;
+        if (pid == 0)
+            pid = lproc_cur->sh->pid;
+        if (pgid == 0)
+            pgid = pid;
+        if (pgid < 0)
+            return -LERR_INVAL;
+        struct lshared *sh = proc_by_pid(pid);
+        if (!sh)
+            return -LERR_SRCH;
+        sh->pgid = pgid;
+        return 0;
+    }
     case SYS_setsid:
-        return lproc_cur->sh->pid;      /* the new session id is our pid */
+        lproc_cur->sh->sid = lproc_cur->sh->pgid = lproc_cur->sh->pid;
+        return lproc_cur->sh->sid;
     case SYS_prctl:
         return 0;                       /* accept and ignore */
     case SYS_getcwd: {
@@ -6542,9 +7204,10 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
     case SYS_readlink:
     case SYS_readlinkat: {
         /* readlink(path, buf, bufsiz): a1,a2,a3.
-         * readlinkat(dirfd, path, buf, bufsiz): a1=dirfd, a2..a4. Only overlay
-         * symlinks resolve; bundle entries are never links, so gcc's probe of
-         * /proc/self/exe still falls back to its default prefix. */
+         * readlinkat(dirfd, path, buf, bufsiz): a1=dirfd, a2..a4. Links in
+         * the overlay and in a bundle resolve; a host mount shows none, and
+         * gcc's probe of /proc/self/exe still falls back to its default
+         * prefix. */
         char pb[UPATH_MAX], pab[RAMFS_NAME];
         long e;
         const char *up = user_path(nr == SYS_readlink ? (uint64_t)a1 : (uint64_t)a2,
@@ -6591,11 +7254,11 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         int isdir;
         uint64_t size, ino;
         if (under_rw_mount(ukey)) {     /* land the removal on the host mount */
-            if (meta_key(ukey, &isdir, &size, &ino, NULL) != 0)
+            if (meta_name(ukey, &isdir, &size, &ino) != 0)
                 return -LERR_NOENT;
             return isdir ? -LERR_ISDIR : remove_9p(ukey);
         }
-        if (meta_path(upath, &isdir, &size, &ino, NULL) == 0)
+        if (meta_name(ukey, &isdir, &size, &ino) == 0)
             return isdir ? -LERR_ISDIR : -LERR_ROFS;
         return -LERR_NOENT;
     }
@@ -6854,6 +7517,11 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
 long
 linux_sys_dispatch(long nr, long a1, long a2, long a3, long a4, long a5)
 {
+    /* Register the giant-lock hooks for 9P data transfers here, at first
+     * dispatch, not at phys init: the boot-time program loader above runs
+     * before any dispatch and must not drop a lock it does not hold. The
+     * stores are idempotent (same values every call). */
+    p9_set_giant_hooks(giant_unlock, giant_take_spin);
     giant_lock();
     lproc_cur->cur_nr = nr;                  /* for the lx_yield spin watchdog */
     long r = linux_sys_dispatch_inner(nr, a1, a2, a3, a4, a5);
@@ -6954,37 +7622,6 @@ build_stack_vec(const char *const *argv, int argc,
     return (uint64_t)(uintptr_t)blk;
 }
 
-/* The initial program stack: argv is the loaded file (argv0) followed by the
- * boot arguments after it, no environment. `./jotun libos.elf bin <file>
- * <args...>` thus reaches the program as <file> <args...>. */
-static uint64_t
-build_stack(const char *argv0, const struct elf_info *exe,
-            const struct elf_info *interp)
-{
-    /* The boot argv and environment are each a handful of strings (the host
-     * caps both well below these), so small fixed arrays suffice. They also
-     * serve as build_stack_vec's placed-pointer scratch, kept on this frame
-     * since they stay tiny regardless of LINUX_MAX_ARGS. */
-    enum { BOOT_ARGS_MAX = 64, BOOT_ENV_MAX = 32 };
-    const char *args[BOOT_ARGS_MAX];
-    const char *env[BOOT_ENV_MAX];
-    char *argp[BOOT_ARGS_MAX];
-    char *envpp[BOOT_ENV_MAX];
-    int argc = 0;
-    int envc = 0;
-
-    args[argc++] = argv0;
-    for (int i = 2; i < boot_argc() && argc < BOOT_ARGS_MAX; i++)
-        args[argc++] = boot_argv(i);
-    /* The host supplies an environment only for an interactive guest (a PATH,
-     * HOME, PS1, and a TERM for the host terminal); otherwise envc is 0 and the
-     * program starts with an empty environment, exactly as before. */
-    for (int i = 0; i < boot_envc() && envc < BOOT_ENV_MAX; i++)
-        env[envc++] = boot_envp(i);
-    return build_stack_vec(args, argc, envc ? env : NULL, envc, exe, interp,
-                           argp, envpp);
-}
-
 /* Copy a NULL-terminated user vector of string pointers into out[] with the
  * strings packed into buf. Returns the count. Snapshotting the strings lets
  * execve overwrite the old image (where argv may live) before building the new
@@ -7027,7 +7664,7 @@ copy_uvec(const char *const *uvec, const char **out, char *buf, size_t buflen)
  * kmalloc'd per execve from the growable kernel heap, not reserved. */
 #define EXEC_STR_MAX (512u * 1024u)
 
-/* Load a program already open on LINUX_FID into the active address space, and
+/* Load a program already open on fid into the active address space, and
  * its PT_INTERP dynamic linker if it has one. The executable loads at
  * LINUX_PROG_BASE (an ET_DYN PIE biased there, an ET_EXEC at its fixed vaddr);
  * the interpreter loads just above it, 2 MiB aligned. On return *entry is where
@@ -7035,15 +7672,18 @@ copy_uvec(const char *const *uvec, const char **out, char *buf, size_t buflen)
  * the executable via AT_ENTRY), else the executable's own. Returns 0, or -1 on
  * any load error. */
 static int
-load_program(struct elf_info *exe, struct elf_info *interp, uint64_t *entry,
-             const unsigned char *exemem, uint64_t exelen)
+load_program(uint32_t fid, struct elf_info *exe, struct elf_info *interp,
+             uint64_t *entry, const unsigned char *exemem, uint64_t exelen)
 {
     /* The executable comes from the writable overlay (an in-memory image) when
      * exemem is set, otherwise from the 9P fid already walked and opened. Its
-     * interpreter, if any, is always a 9P path (the host's ld-linux). */
+     * interpreter, if any, is always a 9P path (the host's ld-linux). The
+     * loader's reads drop the giant lock around each doorbell, so both fids
+     * are reserved pool fids, never shared scratches a concurrent exec could
+     * walk over. */
     int lr = exemem
         ? elf_load_mem(exemem, exelen, VM_USER_LO, VM_USER_HI, LINUX_PROG_BASE, exe)
-        : elf_load_ex(LINUX_FID, VM_USER_LO, VM_USER_HI, LINUX_PROG_BASE, exe);
+        : elf_load_ex(fid, VM_USER_LO, VM_USER_HI, LINUX_PROG_BASE, exe);
     if (lr != 0)
         return -1;
 
@@ -7054,15 +7694,24 @@ load_program(struct elf_info *exe, struct elf_info *interp, uint64_t *entry,
     }
 
     const char *irel = bundle_path(exe->interp);
-    if (ns_walk(irel, LINUX_IFID) != 0)
+    uint32_t ifid = fid_alloc();
+    if (ifid == 0)
         return -1;
-    if (p9_open(LINUX_IFID) != 0) {
-        p9_clunk(LINUX_IFID);
+    if (ns_walk(irel, ifid) != 0) {
+        fid_release(ifid);
         return -1;
     }
+    if (p9_open(ifid) != 0) {
+        p9_clunk(ifid);
+        fid_release(ifid);
+        return -1;
+    }
+    if (under_imm_mount(exe->interp))
+        p9_fid_set_immutable(ifid);
     uint64_t ibase = (exe->load_end + 0x1FFFFF) & ~0x1FFFFFULL;  /* 2 MiB aligned */
-    int r = elf_load_ex(LINUX_IFID, VM_USER_LO, VM_USER_HI, ibase, interp);
-    p9_clunk(LINUX_IFID);
+    int r = elf_load_ex(ifid, VM_USER_LO, VM_USER_HI, ibase, interp);
+    p9_clunk(ifid);
+    fid_release(ifid);
     if (r != 0)
         return -1;
 
@@ -7124,6 +7773,14 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
         kfree(sbuf);
         return -LERR_NOMEM;
     }
+    /* The executable's fid stays reserved across the "#!" loop and the load
+     * (whose reads drop the giant lock); released on every exit below. */
+    uint32_t execfid = fid_alloc();
+    if (execfid == 0) {
+        kfree(shbuf);
+        kfree(sbuf);
+        return -LERR_NOMEM;
+    }
     size_t shoff = 0;
     int shdepth = 0;
     for (;;) {
@@ -7134,17 +7791,21 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
             exemem = ramfs[ri].data;
             exelen = ramfs[ri].len;
         } else {
-            if (ns_walk(rel, LINUX_FID) != 0) {
+            if (ns_walk(rel, execfid) != 0) {
+                fid_release(execfid);
                 kfree(shbuf);
                 kfree(sbuf);
                 return -LERR_NOENT;
             }
-            if (p9_open(LINUX_FID) != 0) {
-                p9_clunk(LINUX_FID);
+            if (p9_open(execfid) != 0) {
+                p9_clunk(execfid);
+                fid_release(execfid);
                 kfree(shbuf);
                 kfree(sbuf);
                 return -LERR_ACCES;
             }
+            if (under_imm_mount(rel))
+                p9_fid_set_immutable(execfid);
         }
 
         /* Peek the first bytes to spot a "#!" interpreter line. 9P reads are
@@ -7156,15 +7817,16 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
             if (hn > 0)
                 memcpy(hdr, exemem, (size_t)hn);
         } else {
-            long r = p9_read(LINUX_FID, 0, hdr, sizeof hdr);
+            long r = p9_read(execfid, 0, hdr, sizeof hdr);
             hn = r > 0 ? (int)r : 0;
         }
         if (hn < 2 || hdr[0] != '#' || hdr[1] != '!')
             break;                      /* an ELF (or the loader rejects it) */
 
         if (!exemem)
-            p9_clunk(LINUX_FID);
+            p9_clunk(execfid);
         if (++shdepth > 4) {            /* bounded against a script cycle */
+            fid_release(execfid);
             kfree(shbuf);
             kfree(sbuf);
             return -LERR_LOOP;
@@ -7189,11 +7851,13 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
             ae--;
         int ilen = ie - is, alen = ae - as, slen = (int)strlen(rel);
         if (ilen <= 0) {                /* "#!" with no interpreter */
+            fid_release(execfid);
             kfree(shbuf);
             kfree(sbuf);
             return -LERR_NOEXEC;
         }
         if (shoff + (size_t)ilen + (size_t)alen + (size_t)slen + 4 > 2048) {
+            fid_release(execfid);
             kfree(shbuf);
             kfree(sbuf);
             return -LERR_NOMEM;
@@ -7247,7 +7911,8 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
     vmspace_t as = linux_vmspace_setup();
     if (!as) {
         if (!exemem)
-            p9_clunk(LINUX_FID);
+            p9_clunk(execfid);
+        fid_release(execfid);
         kfree(shbuf);
         kfree(sbuf);
         return -LERR_NOMEM;
@@ -7256,9 +7921,10 @@ do_execve(const char *path, const char *const *argv, const char *const *envp)
 
     struct elf_info exe, interp;
     uint64_t entry;
-    int lr = load_program(&exe, &interp, &entry, exemem, exelen);
+    int lr = load_program(execfid, &exe, &interp, &entry, exemem, exelen);
     if (!exemem)
-        p9_clunk(LINUX_FID);
+        p9_clunk(execfid);
+    fid_release(execfid);
     if (lr != 0) {
         vmspace_switch(old);            /* keep the old image on failure */
         vmspace_destroy(as);
@@ -7388,6 +8054,330 @@ linux_vmspace_setup(void)
     return vmspace_new();
 }
 
+static const char *
+find_char(const char *s, char c)
+{
+    for (; *s; s++)
+        if (*s == c)
+            return s;
+    return NULL;
+}
+
+static int
+parse_u32_dec(const char *s, uint32_t *out)
+{
+    uint64_t v = 0;
+
+    if (!s || !*s)
+        return -1;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return -1;
+        v = v * 10 + (uint64_t)(*s - '0');
+        if (v > 0xffffffffULL)
+            return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
+/* Read a small text file from the guest 9P root into buf (NUL-terminated). */
+static long
+read_root_text(const char *path, char *buf, size_t cap)
+{
+    if (cap == 0)
+        return -1;
+    uint32_t fid = fid_alloc();
+    if (fid == 0 || ns_walk(path, fid) != 0) {
+        fid_release(fid);
+        return -1;
+    }
+    if (p9_open(fid) != 0) {
+        p9_clunk(fid);
+        fid_release(fid);
+        return -1;
+    }
+    size_t got = 0;
+    while (got + 1 < cap) {
+        long n = p9_read(fid, got, buf + got, cap - 1 - got);
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    p9_clunk(fid);
+    fid_release(fid);
+    buf[got] = '\0';
+    return (long)got;
+}
+
+/* Look up a user (by name when name != NULL, else by uid) in /etc/passwd. */
+static int
+lookup_passwd(const char *name, uint32_t want_uid, uint32_t *uid_out,
+              uint32_t *gid_out)
+{
+    /* Heap buffer, not static: the read drops the giant lock around its
+     * doorbells, so a concurrent lookup on another vCPU must not clobber
+     * the parse in flight. */
+    char *buf = kmalloc(8192);
+    if (!buf)
+        return -1;
+    long n = read_root_text("etc/passwd", buf, 8192);
+    if (n <= 0) {
+        kfree(buf);
+        return -1;
+    }
+
+    int rc = -1;
+    char *p = buf;
+    while (*p) {
+        char *eol = p;
+        while (*eol && *eol != '\n')
+            eol++;
+        if (*eol == '\n')
+            *eol++ = '\0';
+
+        /* name:pass:uid:gid:... */
+        char *c1 = (char *)find_char(p, ':');
+        if (!c1) { p = eol; continue; }
+        *c1 = '\0';
+        char *c2 = (char *)find_char(c1 + 1, ':');
+        if (!c2) { p = eol; continue; }
+        char *c3 = (char *)find_char(c2 + 1, ':');
+        if (!c3) { p = eol; continue; }
+        *c3 = '\0';
+        char *c4 = (char *)find_char(c3 + 1, ':');
+        if (c4) *c4 = '\0';
+
+        uint32_t u = 0, g = 0;
+        if (parse_u32_dec(c2 + 1, &u) == 0 && parse_u32_dec(c3 + 1, &g) == 0) {
+            if ((name && strcmp(p, name) == 0) || (!name && u == want_uid)) {
+                *uid_out = u;
+                *gid_out = g;
+                rc = 0;
+                break;
+            }
+        }
+        p = eol;
+    }
+    kfree(buf);
+    return rc;
+}
+
+/* Look up a group by name in /etc/group. */
+static int
+lookup_group(const char *name, uint32_t *gid_out)
+{
+    char *buf = kmalloc(8192);          /* per-call: see lookup_passwd */
+    if (!buf)
+        return -1;
+    long n = read_root_text("etc/group", buf, 8192);
+    if (n <= 0) {
+        kfree(buf);
+        return -1;
+    }
+
+    int rc = -1;
+    char *p = buf;
+    while (*p) {
+        char *eol = p;
+        while (*eol && *eol != '\n')
+            eol++;
+        if (*eol == '\n')
+            *eol++ = '\0';
+
+        /* name:pass:gid:... */
+        char *c1 = (char *)find_char(p, ':');
+        if (!c1) { p = eol; continue; }
+        *c1 = '\0';
+        char *c2 = (char *)find_char(c1 + 1, ':');
+        if (!c2) { p = eol; continue; }
+        char *c3 = (char *)find_char(c2 + 1, ':');
+        if (c3) *c3 = '\0';
+
+        uint32_t g = 0;
+        if (strcmp(p, name) == 0 && parse_u32_dec(c2 + 1, &g) == 0) {
+            *gid_out = g;
+            rc = 0;
+            break;
+        }
+        p = eol;
+    }
+    kfree(buf);
+    return rc;
+}
+
+/* Set the first process's credentials from the boot block ("uid[:gid]" or
+ * "user[:group]"). Returns 0 on success, -1 if a non-root user/group name
+ * cannot be resolved (refusing to silently fall back to root). */
+static int
+init_user(void)
+{
+    uint32_t len = 0;
+    const char *spec = boot_user(&len);
+    char buf[128];
+
+    if (!spec || len == 0)
+        return 0;
+    if (len >= sizeof buf)
+        return -1;
+    memcpy(buf, spec, len);
+    buf[len] = '\0';
+
+    char *colon = (char *)find_char(buf, ':');
+    const char *us = buf;
+    const char *gs = NULL;
+    if (colon) {
+        *colon = '\0';
+        gs = colon + 1;
+    }
+
+    uint32_t uid = 0, gid = 0;
+    if (parse_u32_dec(us, &uid) == 0) {
+        if (!gs || !gs[0]) {
+            uint32_t dummy = 0;
+            if (lookup_passwd(NULL, uid, &dummy, &gid) != 0)
+                gid = 0;
+        }
+    } else if (strcmp(us, "root") == 0) {
+        uid = 0;
+        gid = 0;
+    } else if (lookup_passwd(us, 0, &uid, &gid) != 0) {
+        con_puts("[bin] unknown user: ");
+        con_puts(us);
+        con_putc('\n');
+        return -1;
+    }
+
+    if (gs && gs[0]) {
+        if (parse_u32_dec(gs, &gid) != 0) {
+            if (strcmp(gs, "root") == 0) {
+                gid = 0;
+            } else if (lookup_group(gs, &gid) != 0) {
+                con_puts("[bin] unknown group: ");
+                con_puts(gs);
+                con_putc('\n');
+                return -1;
+            }
+        }
+    }
+
+    struct lshared *sh = lproc_cur->sh;
+    sh->uid = sh->euid = sh->suid = uid;
+    sh->gid = sh->egid = sh->sgid = gid;
+    return 0;
+}
+
+/* Set the first process's working directory from the boot block (an image's
+ * WorkingDir or a manifest cwd), keeping the root when it does not name a
+ * directory in the served tree. */
+static void
+init_cwd(void)
+{
+    uint32_t len = 0;
+    const char *cwd = boot_cwd(&len);
+    char buf[UPATH_MAX];
+    char key[RAMFS_NAME];
+    int isdir;
+    uint64_t size, ino;
+    size_t i;
+
+    if (!cwd || len == 0)
+        return;
+    if (len >= sizeof buf)
+        len = sizeof buf - 1;
+    memcpy(buf, cwd, len);
+    buf[len] = '\0';
+    resolve_path(buf, key, sizeof key);
+    if (key[0] == '\0')
+        return;                     /* the root */
+    if (meta_key(key, &isdir, &size, &ino, NULL) != 0 || !isdir) {
+        con_puts("[bin] boot cwd is not a directory in the image; "
+                 "staying at /\n");
+        return;
+    }
+    i = 0;
+    while (key[i] && i < sizeof cwd_key - 1) {
+        cwd_key[i] = key[i];
+        i++;
+    }
+    cwd_key[i] = 0;
+}
+
+/* The PATH the init program name is searched in: the boot environment's PATH
+ * (an image's environment now reaches the guest), else a conventional
+ * default. */
+static const char *
+init_path_value(void)
+{
+    for (int i = 0; i < boot_envc(); i++) {
+        const char *e = boot_envp(i);
+        if (e && strncmp(e, "PATH=", 5) == 0)
+            return e + 5;
+    }
+    return "/bin:/sbin:/usr/bin:/usr/sbin";
+}
+
+/* Resolve the init program to a normalized key in out. A name with a slash
+ * resolves against the cwd (or root); a bare name is searched in PATH, as
+ * execvp would. Returns 0 when a non-directory exists at the result. */
+static int
+init_resolve_program(const char *file, char *out, size_t outsz)
+{
+    char key[RAMFS_NAME];
+    int isdir;
+    uint64_t size, ino;
+
+    if (find_char(file, '/') != NULL) {
+        resolve_path(file, key, sizeof key);
+        if (meta_key(key, &isdir, &size, &ino, NULL) != 0 || isdir)
+            return -1;
+        if (strlen(key) + 1 > outsz)
+            return -1;
+        strlcpy(out, key, outsz);
+        return 0;
+    }
+
+    const char *path = init_path_value();
+    const char *p = path;
+    for (;;) {
+        const char *colon = find_char(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        char cand[UPATH_MAX];
+        size_t w = 0;
+        int bad = 0;
+
+        if (dlen > 0) {
+            if (dlen + 1 + strlen(file) >= sizeof cand)
+                bad = 1;
+            else {
+                memcpy(cand, p, dlen);
+                w = dlen;
+                cand[w++] = '/';
+            }
+        }
+        if (!bad) {
+            if (w + strlen(file) >= sizeof cand)
+                bad = 1;
+            else {
+                strlcpy(cand + w, file, sizeof cand - w);
+            }
+        }
+        if (!bad) {
+            resolve_path(cand, key, sizeof key);
+            if (meta_key(key, &isdir, &size, &ino, NULL) == 0 && !isdir) {
+                if (strlen(key) + 1 > outsz)
+                    return -1;
+                strlcpy(out, key, outsz);
+                return 0;
+            }
+        }
+        if (!colon)
+            break;
+        p = colon + 1;
+    }
+    return -1;
+}
+
 void
 linux_elf_run(const char *file)
 {
@@ -7397,6 +8387,8 @@ linux_elf_run(const char *file)
 
     linux_phys_init();
     task_set_resume_hook(linux_on_resume);
+    kernel_as = vmspace_new();
+    task_set_idle_hook(to_kernel_as);
 
     /* The first process and its main thread. It runs on the current task
      * (init); forked children and threads become their own tasks. */
@@ -7415,19 +8407,116 @@ linux_elf_run(const char *file)
     task_set_proc(p);                   /* so the resume hook restores it later */
     lproc_cur = p;
     vmspace_switch(p->sh->vmspace);     /* user window now demand-maps on fault */
+    p->sh->pgid = p->sh->pid;
+    p->sh->sid = p->sh->pid;
+    con_fg_pgrp = p->sh->pgid;
+    init_cwd();
+    if (init_user() != 0)
+        return;
 
-    if (ns_walk(file, LINUX_FID) != 0) {
+    /* Resolve the program the way a shell would: PATH search for a bare
+     * name, cwd-relative for a slash name. Container entrypoints need both
+     * (`docker-entrypoint.sh` is bare, and is usually a script). */
+    char progkey[RAMFS_NAME];
+    if (init_resolve_program(file, progkey, sizeof progkey) != 0) {
         con_puts("[bin] not found in bundle\n");
         return;
     }
-    if (p9_open(LINUX_FID) != 0) {
-        p9_clunk(LINUX_FID);
-        con_puts("[bin] open failed\n");
-        return;
-    }
+
+    /* The initial argv/envp as kernel vectors: argv[0] is the program name
+     * as given, then the boot arguments after it; the environment is the
+     * boot environment (now including image values). A "#!" script rewrites
+     * argv to interp [iarg] script ... in the loop below. */
+    enum { INIT_ARGS_MAX = 64, INIT_ENV_MAX = 128 };
+    const char *kargv[INIT_ARGS_MAX];
+    char *kargp[INIT_ARGS_MAX];
+    const char *kenv[INIT_ENV_MAX];
+    char *kenvp[INIT_ENV_MAX];
+    int kargc = 0, kenvc = 0;
+    kargv[kargc++] = file;
+    for (int i = 2; i < boot_argc() && kargc < INIT_ARGS_MAX; i++)
+        kargv[kargc++] = boot_argv(i);
+    for (int i = 0; i < boot_envc() && kenvc < INIT_ENV_MAX; i++)
+        kenv[kenvc++] = boot_envp(i);
+
+    const char *curpath = progkey;
+    char interpbuf[256], iargbuf[256], scriptbuf[RAMFS_NAME + 2];
+    int shdepth = 0;
     struct elf_info exe, interp;
     uint64_t entry;
-    int lr = load_program(&exe, &interp, &entry, NULL, 0);
+    int lr;
+
+    for (;;) {
+        if (ns_walk(curpath, LINUX_FID) != 0) {
+            con_puts("[bin] not found in bundle\n");
+            return;
+        }
+        if (p9_open(LINUX_FID) != 0) {
+            p9_clunk(LINUX_FID);
+            con_puts("[bin] open failed\n");
+            return;
+        }
+
+        /* Peek for a "#!" interpreter line, as execve does; 9P reads are
+         * offset-based, so the loader re-reads from 0 afterwards. */
+        unsigned char hdr[160];
+        long hn = p9_read(LINUX_FID, 0, hdr, sizeof hdr);
+        if (hn < 2 || hdr[0] != '#' || hdr[1] != '!')
+            break;                      /* an ELF, or the loader rejects it */
+
+        p9_clunk(LINUX_FID);
+        if (++shdepth > 4) {
+            con_puts("[bin] too many nested interpreters\n");
+            return;
+        }
+        int i = 2;
+        while (i < hn && (hdr[i] == ' ' || hdr[i] == '\t'))
+            i++;
+        int is = i;
+        while (i < hn && hdr[i] != ' ' && hdr[i] != '\t' && hdr[i] != '\n')
+            i++;
+        int ie = i;
+        while (i < hn && (hdr[i] == ' ' || hdr[i] == '\t'))
+            i++;
+        int as = i;
+        while (i < hn && hdr[i] != '\n')
+            i++;
+        int ae = i;
+        while (ae > as && (hdr[ae - 1] == ' ' || hdr[ae - 1] == '\t'))
+            ae--;
+        int ilen = ie - is, alen = ae - as;
+        if (ilen <= 0 || ilen >= (int)sizeof interpbuf ||
+            alen >= (int)sizeof iargbuf ||
+            strlen(curpath) + 2 > sizeof scriptbuf) {
+            con_puts("[bin] bad \"#!\" line\n");
+            return;
+        }
+        memcpy(interpbuf, hdr + is, (size_t)ilen);
+        interpbuf[ilen] = '\0';
+        if (alen > 0) {
+            memcpy(iargbuf, hdr + as, (size_t)alen);
+            iargbuf[alen] = '\0';
+        }
+        /* The interpreter opens the script by absolute guest path, whatever
+         * the cwd the host selected. */
+        scriptbuf[0] = '/';
+        strlcpy(scriptbuf + 1, curpath, sizeof scriptbuf - 1);
+
+        const char *oldargs[INIT_ARGS_MAX];
+        int nold = kargc;
+        for (int j = 0; j < nold; j++)
+            oldargs[j] = kargv[j];
+        kargc = 0;
+        kargv[kargc++] = interpbuf;
+        if (alen > 0)
+            kargv[kargc++] = iargbuf;
+        kargv[kargc++] = scriptbuf;
+        for (int j = 1; j < nold && kargc < INIT_ARGS_MAX; j++)
+            kargv[kargc++] = oldargs[j];
+        curpath = interpbuf;
+    }
+
+    lr = load_program(LINUX_FID, &exe, &interp, &entry, NULL, 0);
     p9_clunk(LINUX_FID);
     if (lr != 0) {
         con_puts("[bin] load failed (bad ELF, or interpreter not in bundle?)\n");
@@ -7447,7 +8536,8 @@ linux_elf_run(const char *file)
     arena_init(image_top(&exe, &interp));
     linux_trap_init();
     con_puts("[bin] syscall armed\n");
-    uint64_t rsp = build_stack(file, &exe, &interp);
+    uint64_t rsp = build_stack_vec(kargv, kargc, kenvc ? kenv : NULL, kenvc,
+                                   &exe, &interp, kargp, kenvp);
     con_puts("[bin] stack built\n");
 
     con_puts("[bin] entering guest\n");

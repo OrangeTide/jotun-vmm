@@ -35,10 +35,6 @@
  * store. Must match MMIO_POWEROFF in host/uart.h. */
 #define JOTUN_POWEROFF      0xE0010000ull
 
-#define JOTUN_RING_SLOTS    8u
-#define JOTUN_SLOT_SIZE     256u                    /* bytes, header included */
-#define JOTUN_MSG_MAX       (JOTUN_SLOT_SIZE - 2u)  /* payload per slot */
-
 /* Event-channel bits: the host sets pending, the guest reads and clears it.
  * For now the doorbell is a synchronous MMIO exit, so the response is ready as
  * soon as the doorbell store returns and polling is not strictly needed; the
@@ -85,22 +81,5 @@
 #define JOTUN_GICR_BASE     0xE0300000ull   /* GICv3 redistributor */
 #define JOTUN_GICC_BASE     0xE0400000ull   /* GICv2 CPU interface */
 #define JOTUN_EVENT_SPI     32u
-
-struct jotun_msg {
-    uint16_t len;                   /* payload length, <= JOTUN_MSG_MAX */
-    uint8_t  data[JOTUN_MSG_MAX];
-};
-
-struct jotun_ring {
-    uint32_t req_head;              /* guest produces requests here */
-    uint32_t req_tail;             /* host consumes requests here */
-    uint32_t rsp_head;             /* host produces responses here */
-    uint32_t rsp_tail;             /* guest consumes responses here */
-    uint32_t evt_pending;          /* host sets, guest clears */
-    uint32_t evt_mask;             /* guest sets */
-    uint32_t _pad[2];
-    struct jotun_msg req[JOTUN_RING_SLOTS];
-    struct jotun_msg rsp[JOTUN_RING_SLOTS];
-};
 
 #endif /* JOTUN_ABI_H */

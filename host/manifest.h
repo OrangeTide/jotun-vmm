@@ -7,10 +7,18 @@
 #define MANIFEST_H
 
 #include <limits.h>
+#include <stdint.h>
 
 #define MANIFEST_MAXARG 16
+#define MANIFEST_MAXENV 32
 #define MANIFEST_MAXNET 16
 #define MANIFEST_MAXMOUNT 8
+#define MANIFEST_MAXUSB 8
+
+struct manifest_usb {
+    uint16_t vid;
+    uint16_t pid;
+};
 
 /* One "net allow <cidr> <ports> [proto]" rule, kept as unparsed strings; the
  * host turns these into the numeric net policy. */
@@ -47,8 +55,12 @@ struct manifest {
     char cmdline[512];                  /* kernel command line, exposed to the
                                          * guest as /proc/cmdline, or "" */
     int  interactive;                   /* wire the console to the host terminal */
+    char cwd[PATH_MAX];                 /* initial working directory, or "" */
+    char user[128];                     /* initial user ("uid[:gid]" or "name[:group]"), or "" */
     int  argc;
     char argv[MANIFEST_MAXARG][PATH_MAX];   /* init program and arguments */
+    int  nenv;
+    char env[MANIFEST_MAXENV][256];     /* "NAME=value" overrides/additions */
     int  nnet;
     struct manifest_net net[MANIFEST_MAXNET];   /* network-allow rules */
 
@@ -57,6 +69,11 @@ struct manifest {
      * are declared. */
     int  nmount;
     struct manifest_mount mount[MANIFEST_MAXMOUNT];
+
+    /* Authorized USB devices to take over for this guest ("usb <vid>:<pid>" or
+     * "usb allow <vid>:<pid>"). */
+    int  nusb;
+    struct manifest_usb usb[MANIFEST_MAXUSB];
 };
 
 /* Parse the manifest file at path. Returns 0 on success, -1 on error. */

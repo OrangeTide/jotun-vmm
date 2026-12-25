@@ -19,7 +19,7 @@ typedef void (*task_fn)(void);
  * stacks are allocated from the growable kernel heap only when it spawns, so an
  * unused slot costs almost nothing. It must stay above LINUX_NPROC (the Linux
  * process/thread ceiling in linuxelf.c): every Linux thread runs on one libOS
- * task, and the libOS service tasks (init, net, draw, webterm) need slots too,
+ * task, and the libOS service tasks (init, net) need slots too,
  * so this is sized a little above that cap. */
 #define TASK_MAX    320
 
@@ -85,6 +85,7 @@ int task_self(void);
 /* Register a hook the scheduler calls on an event interrupt and whenever an
  * idle cpu is woken. A subsystem (net, draw) uses it to wake its own parked
  * tasks when a device event arrives. Several may be registered. */
+void task_set_idle_hook(void (*fn)(void));
 void task_add_event_hook(void (*fn)(void));
 
 /* End the current task with an exit status (NULL or "" means success). Does

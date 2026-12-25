@@ -62,8 +62,9 @@
 typedef uint64_t vmspace_t;                 /* physical address of the L1 table */
 
 /* The active address space (the running process), tracked by vmspace_switch
- * and consulted by the page-fault handler. */
-extern vmspace_t cur_vmspace;
+ * and consulted by the page-fault handler. Stored at offset 8 of struct percpu. */
+extern void *arch_get_percpu(void);
+#define cur_vmspace (((vmspace_t *)arch_get_percpu())[1])
 
 /* A guard band in the user window that pf_handle refuses to demand-page: a
  * fault in [pf_guard_lo, pf_guard_hi) is reported fatal instead of being backed

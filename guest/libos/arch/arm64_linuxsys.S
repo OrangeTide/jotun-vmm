@@ -112,8 +112,8 @@ svc_entry:
     /* Free x0,x1 by parking them on SP_EL1, then reach the trapframe via
      * lproc_cur (its first field is the trapframe). */
     stp     x0, x1, [sp, #-16]!
-    adrp    x0, lproc_cur
-    ldr     x0, [x0, #:lo12:lproc_cur]
+    mrs     x0, tpidr_el1
+    ldr     x0, [x0]
 
     stp     x2,  x3,  [x0, #16]
     stp     x4,  x5,  [x0, #32]
@@ -156,8 +156,8 @@ svc_entry:
 
     /* A blocking syscall may have switched tasks and back, so reload lproc_cur,
      * store the return value, and resume. */
-    adrp    x19, lproc_cur
-    ldr     x19, [x19, #:lo12:lproc_cur]
+    mrs     x19, tpidr_el1
+    ldr     x19, [x19]
     str     x0, [x19, #TF_X0]
     b       restore_tf
 
@@ -203,8 +203,8 @@ restore_tf:
  ****************************************************************/
 el1t_irq:
     stp     x0, x1, [sp, #-16]!
-    adrp    x0, lproc_cur
-    ldr     x0, [x0, #:lo12:lproc_cur]
+    mrs     x0, tpidr_el1
+    ldr     x0, [x0]
 
     stp     x2,  x3,  [x0, #16]
     stp     x4,  x5,  [x0, #32]
@@ -295,8 +295,8 @@ el1t_irq:
 
     /* A reschedule may have run other tasks and returned here, so reload
      * lproc_cur before restoring this process's frame. */
-    adrp    x19, lproc_cur
-    ldr     x19, [x19, #:lo12:lproc_cur]
+    mrs     x19, tpidr_el1
+    ldr     x19, [x19]
     b       restore_tf
 
 /****************************************************************
@@ -379,8 +379,8 @@ abort_entry:
     /* Save the faulting app context into lproc_cur->tf (its first field), the
      * way svc_entry does, so linux_fault_entry can run a handler against it. The
      * app's x0..x30 are on the abort stack at sp+0..240. */
-    adrp    x1, lproc_cur
-    ldr     x1, [x1, #:lo12:lproc_cur]
+    mrs     x1, tpidr_el1
+    ldr     x1, [x1]
     ldp     x2, x3, [sp, #0]
     stp     x2, x3, [x1, #0]
     ldp     x2, x3, [sp, #16]
@@ -486,8 +486,8 @@ linux_jump:
     mov     x2, #0x304             /* SPSR: EL1t (M=0b0100), DAIF=0b1001 (I and F clear) */
     msr     spsr_el1, x2
 
-    adrp    x2, lproc_cur
-    ldr     x2, [x2, #:lo12:lproc_cur]
+    mrs     x2, tpidr_el1
+    ldr     x2, [x2]
     ldr     x2, [x2, #TF_KSTACK]
     mov     sp, x2                  /* SP_EL1 = handler stack */
 

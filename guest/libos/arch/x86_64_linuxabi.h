@@ -299,6 +299,12 @@ arch_cycles(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
+static inline uint64_t
+arch_cycles_hz(void)
+{
+    return 1000000000ULL;
+}
+
 /* The SYSCALL trap entry and the two user-entry paths (arch/x86_64_linuxsys.S).
  * linux_jump enters a freshly loaded image; linux_resume continues a process
  * from its trapframe (a fork child, or a thread). */

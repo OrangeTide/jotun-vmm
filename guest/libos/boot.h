@@ -29,6 +29,13 @@ int boot_nrwmount(void);
  * Points into the boot block, mapped for the life of the guest. */
 const char *boot_rwmount(int i);
 
+/* Out-of-band immutability hints for the 9P file cache. */
+int boot_imm_root(void);
+int boot_nimmmount(void);
+const char *boot_immmount(int i);
+int boot_nmutmount(void);
+const char *boot_mutmount(int i);
+
 /* The preemption-timer rate in ticks per second, or 0 when no timer is running
  * (then there is no host-driven clock and callers fall back to the cycle
  * counter). Constant for the life of the guest. */
@@ -61,5 +68,14 @@ int boot_console_interactive(void);
 /* The kernel command line the host supplied (served as /proc/cmdline), or NULL
  * when none. It is not NUL-terminated; *len receives its length in bytes. */
 const char *boot_cmdline(uint32_t *len);
+
+/* The initial working directory the host supplied (an image's WorkingDir or a
+ * manifest cwd), or NULL for the guest root. It is not NUL-terminated; *len
+ * receives its length in bytes. */
+const char *boot_cwd(uint32_t *len);
+
+/* The initial user spec ("uid[:gid]" or "user[:group]") the host supplied, or
+ * NULL for root. Not NUL-terminated; *len receives its length in bytes. */
+const char *boot_user(uint32_t *len);
 
 #endif /* LIBOS_BOOT_H */

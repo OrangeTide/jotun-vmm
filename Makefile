@@ -71,7 +71,7 @@ ifeq ($(OS), Darwin)
     CFLAGS += -D__APPLE__
     LDFLAGS += -framework Hypervisor
     SRC = host/vmm_hvf.c host/elf.c host/uart.c host/p9srv.c host/p9mem.c \
-        host/p9smolvfs.c host/p9overlay.c host/p9graft.c host/p9hostdir.c host/manifest.c host/net.c host/http.c host/bundlepull.c host/main.c $(SMOLVFS_SRC)
+        host/p9smolvfs.c host/p9overlay.c host/p9graft.c host/p9hostdir.c host/manifest.c host/runconf.c host/net.c host/http.c host/bundlepull.c host/main.c $(SMOLVFS_SRC)
     CC = clang
     GUEST = libos.elf
     LIBOS_ARCH = guest/libos/arch/arm64.c guest/libos/arch/arm64_ctx.S \
@@ -88,7 +88,7 @@ ifeq ($(OS), Darwin)
 else
     CFLAGS += -D__linux__
     SRC = host/vmm_kvm.c host/elf.c host/uart.c host/p9srv.c host/p9mem.c \
-        host/p9smolvfs.c host/p9overlay.c host/p9graft.c host/p9hostdir.c host/manifest.c host/net.c host/http.c host/bundlepull.c host/main.c $(SMOLVFS_SRC)
+        host/p9smolvfs.c host/p9overlay.c host/p9graft.c host/p9hostdir.c host/manifest.c host/runconf.c host/net.c host/http.c host/bundlepull.c host/main.c $(SMOLVFS_SRC)
     CC = gcc
     GUEST_CFLAGS += -no-pie
     ifeq ($(ARCH), x86_64)
@@ -150,12 +150,24 @@ FORCE:
 # selected arch file. It needs its own include path and links all objects. The
 # guest is the Linux binary-compatibility emulation; networking (net.c, ns.c)
 # backs its sockets and 9P (p9.c) its filesystem.
+# USB device takeover is opt-in. The host side links libusb, so it is excluded
+# from the default build to keep a clean checkout buildable with only a C
+# compiler. Build it with `make JOTUN_USB=1` (needs libusb-1.0 development
+# files); that defines JOTUN_USB for host and guest and adds the USB sources.
+ifdef JOTUN_USB
+    CFLAGS += -DJOTUN_USB $(shell pkg-config --cflags libusb-1.0 2>/dev/null)
+    LDFLAGS += $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
+    GUEST_CFLAGS += -DJOTUN_USB
+    SRC += host/usb.c
+    USB_GUEST_SRC = guest/libos/usb.c guest/libos/usb_hid.c
+endif
+
 LIBOS_SRC_COMMON = guest/libos/main.c guest/libos/mem.c guest/libos/task.c \
     guest/libos/boot.c guest/libos/p9.c guest/libos/elfload.c \
     guest/libos/ns.c guest/libos/net.c \
     guest/libos/string.c guest/libos/fmt.c \
     guest/libos/print.c \
-    guest/libos/linuxelf.c
+    guest/libos/linuxelf.c $(USB_GUEST_SRC)
 LIBOS_SRC = $(LIBOS_SRC_COMMON) $(LIBOS_ARCH)
 
 # The guest is integer-only (-mgeneral-regs-only) except fmtfloat.c, the format

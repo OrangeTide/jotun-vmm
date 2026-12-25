@@ -10,9 +10,9 @@
 #include "jotun_boot.h"
 #include "jotun_abi.h"
 
-#define MAX_ARGV    32
+#define MAX_ARGV    64
 
-#define MAX_ENVV    32
+#define MAX_ENVV    128
 
 static const struct jotun_bootinfo *info;
 static const char *argv[MAX_ARGV];
@@ -21,6 +21,10 @@ static const char *envv[MAX_ENVV];
 static int envc;
 static const char *cmdline;     /* kernel command line in the blob, or NULL */
 static uint32_t cmdline_len;
+static const char *cwd;         /* initial working directory in the blob, or NULL */
+static uint32_t cwd_len;
+static const char *user;        /* initial user spec in the blob, or NULL */
+static uint32_t user_len;
 
 int
 boot_init(void)
@@ -69,6 +73,24 @@ boot_init(void)
         cmdline_len = b->cmdline_len < avail ? b->cmdline_len : avail;
         cmdline = (const char *)&b->blob[off];
     }
+    off += cmdline_len;
+
+    /* The initial working directory follows the command line, likewise
+     * length-bounded without a terminator. */
+    if (b->cwd_len && off < b->blob_len) {
+        uint32_t avail = b->blob_len - off;
+        cwd_len = b->cwd_len < avail ? b->cwd_len : avail;
+        cwd = (const char *)&b->blob[off];
+    }
+    off += cwd_len;
+
+    /* The initial user spec follows the working directory, likewise
+     * length-bounded without a terminator. */
+    if (b->user_len && off < b->blob_len) {
+        uint32_t avail = b->blob_len - off;
+        user_len = b->user_len < avail ? b->user_len : avail;
+        user = (const char *)&b->blob[off];
+    }
     return 0;
 }
 
@@ -107,6 +129,46 @@ boot_rwmount(int i)
     if (!info || i < 0 || i >= boot_nrwmount())
         return NULL;
     return info->rwmount[i];
+}
+
+int
+boot_imm_root(void)
+{
+    return info && info->imm_root ? 1 : 0;
+}
+
+int
+boot_nimmmount(void)
+{
+    if (!info)
+        return 0;
+    uint32_t n = info->nimmmount;
+    return n > JOTUN_BOOT_RWMOUNT_MAX ? JOTUN_BOOT_RWMOUNT_MAX : (int)n;
+}
+
+const char *
+boot_immmount(int i)
+{
+    if (!info || i < 0 || i >= boot_nimmmount())
+        return NULL;
+    return info->immmount[i];
+}
+
+int
+boot_nmutmount(void)
+{
+    if (!info)
+        return 0;
+    uint32_t n = info->nmutmount;
+    return n > JOTUN_BOOT_RWMOUNT_MAX ? JOTUN_BOOT_RWMOUNT_MAX : (int)n;
+}
+
+const char *
+boot_mutmount(int i)
+{
+    if (!info || i < 0 || i >= boot_nmutmount())
+        return NULL;
+    return info->mutmount[i];
 }
 
 uint32_t
@@ -163,4 +225,20 @@ boot_cmdline(uint32_t *len)
     if (len)
         *len = cmdline_len;
     return cmdline;
+}
+
+const char *
+boot_cwd(uint32_t *len)
+{
+    if (len)
+        *len = cwd_len;
+    return cwd;
+}
+
+const char *
+boot_user(uint32_t *len)
+{
+    if (len)
+        *len = user_len;
+    return user;
 }

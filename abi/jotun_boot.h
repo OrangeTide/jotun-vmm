@@ -18,7 +18,7 @@
 /* Sentinel and version, so the guest can tell a block was placed and that the
  * two sides agree on the layout. */
 #define JOTUN_BOOT_MAGIC    0x4a4f5442u     /* a fixed sentinel, "JOTB" */
-#define JOTUN_BOOT_VERSION  6u
+#define JOTUN_BOOT_VERSION  9u
 
 /* console_flags bits. INTERACTIVE marks a guest whose console is wired to a
  * live host terminal: stdin delivers keystrokes and the guest runs a tty line
@@ -26,7 +26,7 @@
 #define JOTUN_CONSOLE_INTERACTIVE  0x1u
 
 /* Byte budget for the packed string blob. The whole block is one page. */
-#define JOTUN_BOOT_BLOB_MAX 3440u
+#define JOTUN_BOOT_BLOB_MAX 2400u
 
 /* Writable-mount guest prefixes. The host lists the guest-visible mountpoint of
  * each writable host mount here (for example "/out"); the guest routes a
@@ -37,8 +37,10 @@
 
 /* The parameter block. argc argument strings followed by envc environment
  * strings live in blob[], each NUL-terminated and concatenated in order; the
- * kernel command line follows them (cmdline_len bytes, no terminator counted).
- * blob_len is the total bytes used. The init program is argv[0]. */
+ * kernel command line follows them (cmdline_len bytes, no terminator counted),
+ * then the initial working directory (cwd_len bytes, likewise unterminated).
+ * blob_len is the total bytes used. The init program is argv[0]. Version 7
+ * added cwd_len; version 6 blocks had no working directory. */
 struct jotun_bootinfo {
     uint32_t magic;
     uint32_t version;
@@ -48,6 +50,15 @@ struct jotun_bootinfo {
     uint32_t blob_len;              /* bytes used in blob */
     uint32_t nrwmount;              /* writable-mount prefixes in rwmount[] */
     char     rwmount[JOTUN_BOOT_RWMOUNT_MAX][JOTUN_BOOT_RWMOUNT_LEN];
+    /* Out-of-band immutability hints for the guest's 9P file cache, kept off
+     * the 9P2000.L wire. imm_root is 1 when "/" is a content-addressed bundle;
+     * immmount[] lists grafted bundle prefixes and mutmount[] lists grafted
+     * host-directory prefixes (both ro and rw, since the host can change them). */
+    uint32_t imm_root;
+    uint32_t nimmmount;
+    char     immmount[JOTUN_BOOT_RWMOUNT_MAX][JOTUN_BOOT_RWMOUNT_LEN];
+    uint32_t nmutmount;
+    char     mutmount[JOTUN_BOOT_RWMOUNT_MAX][JOTUN_BOOT_RWMOUNT_LEN];
     /* Preemption-timer parameters. timer_hz is the tick rate the host drives
      * (0 when no timer is running). timer_ticks is a monotonic counter the host
      * increments once per tick, in wall time, independent of the guest's
@@ -75,6 +86,12 @@ struct jotun_bootinfo {
     /* Length of the kernel command line in blob[], placed right after the argv
      * and envp strings. The guest exposes it as /proc/cmdline. 0 when none. */
     uint32_t cmdline_len;
+    /* Length of the initial working directory in blob[], right after the
+     * kernel command line. Empty means the guest root. */
+    uint32_t cwd_len;
+    /* Length of the initial user spec ("uid[:gid]" or "user[:group]") in
+     * blob[], right after cwd. Empty means root (0:0). */
+    uint32_t user_len;
     uint8_t  blob[JOTUN_BOOT_BLOB_MAX];
 };
 

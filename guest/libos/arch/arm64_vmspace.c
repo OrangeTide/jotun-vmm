@@ -95,8 +95,27 @@ static int      g_three;        /* 4K: a level-1 root above the level-2 (3 level
 static uint64_t free_head;
 static int      physmap_on;                 /* phys_to_virt uses the physmap once set */
 
-/* The address space the fault handler maps into (the running process). */
-vmspace_t cur_vmspace;
+/* Spinlocks for the frame/ASID allocator and page-fault path, padded onto
+ * separate cache lines to avoid false sharing across vCPUs. */
+static volatile int mm_lock __attribute__((aligned(256)));
+static volatile int pf_lock __attribute__((aligned(256)));
+
+static unsigned long
+mm_acquire(void)
+{
+    unsigned long f = arch_irq_save();
+    while (__atomic_exchange_n(&mm_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&mm_lock, __ATOMIC_RELAXED))
+            arch_cpu_relax();
+    return f;
+}
+
+static void
+mm_release(unsigned long f)
+{
+    __atomic_store_n(&mm_lock, 0, __ATOMIC_RELEASE);
+    arch_irq_restore(f);
+}
 
 /* The stack guard band pf_handle refuses to back; see vmspace.h. */
 uint64_t pf_guard_lo, pf_guard_hi;
@@ -104,8 +123,8 @@ uint64_t pf_guard_lo, pf_guard_hi;
 /* The demand-grown kernel heap window. A run of level-3 tables (built once by
  * kheap_init) is shared by every address space. On the 4 KiB granule they hang
  * off one level-2 table (kheap_l2); on 16 KiB they sit directly in the root. */
-#define KHEAP_WIN    0x10000000ULL          /* 256 MiB window */
-static uint64_t     kheap_l3[128];          /* enough L3 tables for 256 MiB at 4K */
+#define KHEAP_WIN    0x18000000ULL          /* 384 MiB; the 9P cache may take 128 */
+static uint64_t     kheap_l3[192];          /* enough L3 tables for 384 MiB at 4K */
 static uint64_t     kheap_l2;               /* 4K: the L2 holding the L3 tables */
 static int          kheap_nl3;
 static uint64_t     kheap_top;
@@ -148,9 +167,12 @@ phys_init(uint64_t lo, uint64_t hi)
 uint64_t
 phys_alloc(void)
 {
+    unsigned long lk = mm_acquire();
     uint64_t f = free_head;
-    if (f == 0)
+    if (f == 0) {
+        mm_release(lk);
         return 0;
+    }
     uint64_t next = *(uint64_t *)phys_to_virt(f);
     /* The free list is a chain through the frames themselves, so a stray write to
      * a free frame (or a wrong free) can splice in an address outside the pool.
@@ -158,6 +180,7 @@ phys_alloc(void)
      * stack in the heap band, say), so catch it here where the chain is still
      * intact rather than downstream. A healthy list never trips this. */
     if (f < g_pool_lo || f >= g_pool_hi || (f & (VM_PAGE - 1)) != 0) {
+        mm_release(lk);
         con_puts("\n*** phys_alloc: out-of-pool frame ***\n  f=");
         con_puthex(f);
         con_puts(" next=");
@@ -171,6 +194,7 @@ phys_alloc(void)
             __asm__ volatile ("wfi");
     }
     free_head = next;
+    mm_release(lk);
     uint8_t *zv = phys_to_virt(f);
     memset(zv, 0, VM_PAGE);
     /* The zero above is written through the non-cacheable physmap. The next
@@ -211,8 +235,10 @@ phys_free(uint64_t frame)
             __asm__ volatile ("dc civac, %0" : : "r"(v + off) : "memory");
         __asm__ volatile ("dsb ish" ::: "memory");
     }
+    unsigned long lk = mm_acquire();
     *(uint64_t *)v = free_head;
     free_head = frame;
+    mm_release(lk);
 }
 
 /* Map a table frame, or a vmspace handle, to its kernel pointer. g_addr masks off
@@ -245,12 +271,15 @@ static uint64_t asid_used[4] = { 1 };
 static uint64_t
 asid_alloc(void)
 {
+    unsigned long lk = mm_acquire();
     for (int i = 0; i < 256; i++) {
         if (!(asid_used[i >> 6] & (1ULL << (i & 63)))) {
             asid_used[i >> 6] |= (1ULL << (i & 63));
+            mm_release(lk);
             return (uint64_t)i;
         }
     }
+    mm_release(lk);
     return 0;
 }
 
@@ -259,9 +288,11 @@ asid_free(uint64_t asid)
 {
     if (asid == 0)
         return;
-    asid_used[asid >> 6] &= ~(1ULL << (asid & 63));
     __asm__ volatile ("dsb ish; tlbi aside1is, %0; dsb ish; isb"
                       : : "r"(asid << 48) : "memory");
+    unsigned long lk = mm_acquire();
+    asid_used[asid >> 6] &= ~(1ULL << (asid & 63));
+    mm_release(lk);
 }
 
 /* Publish a translation-table write to the hardware table walker. */
@@ -371,7 +402,7 @@ vmspace_unmap(vmspace_t as, uint64_t vaddr)
     uint64_t *first = walk_hw(as, vaddr, 0);
     if (!first || !(*first & 1))
         return 0;
-    phys_free(pte_frame16(*first));
+    uint64_t victim = pte_frame16(*first);
     for (unsigned k = 0; k < FRAME_PTES; k++) {
         uint64_t *e = walk_hw(as, vaddr + (uint64_t)k * g_hwpage, 0);
         if (e) {
@@ -381,6 +412,7 @@ vmspace_unmap(vmspace_t as, uint64_t vaddr)
     }
     if ((as & g_addr) == (cur_vmspace & g_addr))
         __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb");
+    phys_free(victim);
     return 1;
 }
 
@@ -720,12 +752,22 @@ pf_handle(uint64_t far, uint64_t esr)
     uint64_t f = phys_alloc();
     if (!f)
         return 0;
+    while (__atomic_exchange_n(&pf_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&pf_lock, __ATOMIC_RELAXED))
+            arch_cpu_relax();
+    if (vmspace_lookup(cur_vmspace, far)) {     /* a sibling mapped it first */
+        __atomic_store_n(&pf_lock, 0, __ATOMIC_RELEASE);
+        phys_free(f);
+        return 1;
+    }
     /* Back the whole 16 KiB logical page containing the fault. */
     if (vmspace_map(cur_vmspace, far & ~(VM_PAGE - 1), f, 0) != 0) {
+        __atomic_store_n(&pf_lock, 0, __ATOMIC_RELEASE);
         phys_free(f);
         return 0;
     }
-    __asm__ volatile ("dsb ishst; tlbi vmalle1is; dsb ish; isb");
+    __asm__ volatile ("dsb ishst; isb");
+    __atomic_store_n(&pf_lock, 0, __ATOMIC_RELEASE);
     return 1;
 }
 

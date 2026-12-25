@@ -19,6 +19,9 @@
 #include "p9.h"
 #include "print.h"
 #include "task.h"
+#ifdef JOTUN_USB
+#include "usb.h"
+#endif
 #include "jotun_abi.h"
 #include "vmspace.h"
 
@@ -108,6 +111,9 @@ kmain(unsigned long id)
             con_puts("9p: mounted\n");
         ns_init();
         net_init();
+#ifdef JOTUN_USB
+        usb_init();
+#endif
 
         task_spawn("init", init_task);
         __atomic_store_n(&boot_ready, 1, __ATOMIC_RELEASE);

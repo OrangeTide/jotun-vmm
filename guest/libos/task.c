@@ -67,10 +67,15 @@ struct task {
 /* Called with t->proc before the scheduler runs a task that has one, so a
  * subsystem can switch the active address space into that process. */
 static void (*resume_hook)(void *proc);
+static void (*idle_hook)(void);
+void task_set_idle_hook(void (*fn)(void)) { idle_hook = fn; }
+static int spawn_common(const char *name, task_fn fn, void *proc);
 
 /* Per-cpu state, reached through arch_get_percpu. self lets a caller that
  * holds a struct percpu * recover the pointer the arch register hands back. */
 struct percpu {
+    void                *lproc;     /* offset 0: read by asm */
+    uint64_t            vmspace;    /* offset 8: cur_vmspace */
     struct percpu       *self;
     int                 id;
     struct task         *cur;       /* running task on this cpu, or NULL */
@@ -95,11 +100,20 @@ static volatile int shutdown;       /* set once the system has quiesced */
 static void (*event_hooks[MAX_HOOKS])(void);
 static int nhooks;
 
+static volatile int hook_lock;
+
 static void
 run_event_hooks(void)
 {
+    unsigned long f = arch_irq_save();
+    if (__atomic_exchange_n(&hook_lock, 1, __ATOMIC_ACQUIRE)) {
+        arch_irq_restore(f);
+        return;
+    }
     for (int i = 0; i < nhooks; i++)
         event_hooks[i]();
+    __atomic_store_n(&hook_lock, 0, __ATOMIC_RELEASE);
+    arch_irq_restore(f);
 }
 
 static struct percpu *
@@ -194,6 +208,12 @@ task_trampoline(void)
 int
 task_spawn(const char *name, task_fn fn)
 {
+    return spawn_common(name, fn, NULL);
+}
+
+static int
+spawn_common(const char *name, task_fn fn, void *proc)
+{
     int id = -1;
     unsigned long f = lock_irq();
 
@@ -216,7 +236,7 @@ task_spawn(const char *name, task_fn fn)
         t->note_head = t->note_tail = 0;
         t->parked = 0;
         t->wake_pending = 0;
-        t->proc = NULL;
+        t->proc = proc;
         t->state = TASK_READY;
         enqueue(t);
         id = i;
@@ -232,13 +252,7 @@ task_spawn(const char *name, task_fn fn)
 int
 task_spawn_proc(const char *name, task_fn fn, void *proc)
 {
-    int id = task_spawn(name, fn);
-    if (id >= 0) {
-        unsigned long f = lock_irq();
-        tasks[id].proc = proc;
-        unlock_irq(f);
-    }
-    return id;
+    return spawn_common(name, fn, proc);
 }
 
 void
@@ -300,8 +314,10 @@ sched_start(void)
          * per context switch. */
         static uint64_t last_hook_tick;
         uint64_t tick = boot_timer_ticks();
-        if (tick != last_hook_tick) {
-            last_hook_tick = tick;
+        uint64_t prev = __atomic_load_n(&last_hook_tick, __ATOMIC_RELAXED);
+        if (tick != prev &&
+            __atomic_compare_exchange_n(&last_hook_tick, &prev, tick, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             run_event_hooks();
         }
 
@@ -350,6 +366,8 @@ sched_start(void)
 
         struct task *done = pc->cur;
         pc->cur = NULL;
+        if (done->proc && idle_hook)
+            idle_hook();
         unsigned char *free1 = NULL, *free2 = NULL;
 
         f = lock_irq();
@@ -539,7 +557,7 @@ task_reap(int id)
         return -1;
     unsigned long f = lock_irq();
     struct task *t = &tasks[id];
-    int ok = (t->state == TASK_ZOMBIE);
+    int ok = (t->state == TASK_ZOMBIE && t->stack == NULL); /* off its cpu */
     if (ok)
         t->state = TASK_FREE;
     unlock_irq(f);

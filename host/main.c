@@ -17,6 +17,9 @@
 #include "jotun_boot.h"
 #include "jotun_9p.h"
 #include "jotun_net.h"
+#ifdef JOTUN_USB
+#include "jotun_usb.h"
+#endif
 #include "p9srv.h"
 #include "p9mem.h"
 #include "p9smolvfs.h"
@@ -25,8 +28,11 @@
 #include "p9hostdir.h"
 #include "manifest.h"
 #include "bundlepull.h"
+#include "runconf.h"
 #include "net.h"
-#include "version.h"
+#ifdef JOTUN_USB
+#include "usb.h"
+#endif
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -126,12 +132,19 @@ struct guest {
     int nvcpus;
 
     struct netdev *netdev;      /* net provider sharing this guest's channel */
+#ifdef JOTUN_USB
+    struct usbdev *usbdev;      /* USB takeover provider for this guest */
+#endif
     struct p9srv p9;            /* 9P server, guarded by dev_lock */
     struct net_policy policy;   /* net rules for this guest */
     struct manifest manifest;   /* this guest's domain config, if from -m */
 };
 
 static struct guest guests[MAX_GUESTS];
+#ifdef JOTUN_USB
+static struct usb_rule g_cli_usb[MANIFEST_MAXUSB];
+static int g_ncli_usb;
+#endif
 
 /* The preemption-timer rate (JOTUN_HZ), 0 when disabled. Set once before guest
  * bring-up and read by setup_bootinfo, so the guest learns it at boot. */
@@ -260,15 +273,34 @@ gpa_to_host(struct guest *gp, uint64_t gpa, uint64_t len)
     return gp->gm.base + gpa;
 }
 
+/* Whether an environment list already carries NAME. */
+static int
+boot_env_has(char **envv, int nenv, const char *name)
+{
+    size_t nlen = strlen(name);
+    for (int i = 0; i < nenv; i++) {
+        const char *eq = strchr(envv[i], '=');
+        if (eq && (size_t)(eq - envv[i]) == nlen &&
+            memcmp(envv[i], name, nlen) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 /* Write the boot parameter block into guest RAM before the vcpu starts. The
  * guest argv is whatever follows the kernel image on the command line, with
- * argv[0] the init program. */
-static void
-setup_bootinfo(struct guest *gp, int gargc, char **gargv)
+ * argv[0] the init program; envv is the already-merged environment (image
+ * values with manifest overrides applied) and cwd the initial working
+ * directory ("" or NULL for the root). Returns 0, or -1 when the strings do
+ * not fit the boot blob: a truncated argv or environment would run the wrong
+ * program quietly, so overflow refuses the boot instead. */
+static int
+setup_bootinfo(struct guest *gp, int gargc, char **gargv, char **envv,
+               int nenv, const char *cwd, const char *user, int imm_root)
 {
     struct jotun_bootinfo *b = gpa_to_host(gp, JOTUN_BOOT_BASE, sizeof(*b));
     if (!b)
-        return;
+        return -1;
 
     memset(b, 0, sizeof(*b));
     b->magic = JOTUN_BOOT_MAGIC;
@@ -288,43 +320,76 @@ setup_bootinfo(struct guest *gp, int gargc, char **gargv)
     b->irq_model = (uint32_t)vmm_vm_irq_model(gp->vm, gp->nvcpus);
 
     uint32_t off = 0;
-    int n = 0;
     for (int i = 0; i < gargc; i++) {
         size_t len = strlen(gargv[i]) + 1;
-        if (off + len > JOTUN_BOOT_BLOB_MAX)
-            break;
+        if (off + len > JOTUN_BOOT_BLOB_MAX) {
+            fprintf(stderr, "[boot] arguments do not fit the boot block\n");
+            return -1;
+        }
         memcpy(&b->blob[off], gargv[i], len);
         off += (uint32_t)len;
-        n++;
     }
-    b->argc = (uint32_t)n;
+    b->argc = (uint32_t)gargc;
 
-    /* An interactive guest gets its console wired to the host terminal and a
-     * small default environment so its shell has a PATH, a home, a prompt, and
-     * a TERM that matches the host terminal (raw byte passthrough, so the guest
-     * must emit escapes for the real terminal rather than assume TERM=linux). */
+    /* The environment is the merged image/manifest list. An interactive
+     * guest additionally gets a TERM matching the host terminal (raw byte
+     * passthrough, so the guest must emit escapes for the real terminal
+     * rather than assume TERM=linux), overriding any TERM in the list, and
+     * default PATH/HOME/PS1 values for names the list does not carry, so its
+     * shell has somewhere to start. */
     int interactive = gp->manifest.interactive && isatty(STDIN_FILENO);
     b->console_flags = interactive ? JOTUN_CONSOLE_INTERACTIVE : 0;
     uint32_t envc = 0;
+    const char *extra[3];
+    int nextra = 0;
+    char termvar[64];
+    if (interactive) {
+        if (!boot_env_has(envv, nenv, "PATH"))
+            extra[nextra++] = "PATH=/bin:/sbin:/usr/bin:/usr/sbin";
+        if (!boot_env_has(envv, nenv, "HOME"))
+            extra[nextra++] = "HOME=/root";
+        if (!boot_env_has(envv, nenv, "PS1"))
+            extra[nextra++] = "PS1=\\w \\$ ";
+    }
+    for (int i = 0; i < nenv; i++) {
+        if (interactive) {
+            const char *eq = strchr(envv[i], '=');
+            if (eq && (size_t)(eq - envv[i]) == 4 &&
+                memcmp(envv[i], "TERM", 4) == 0)
+                continue;       /* replaced by the host terminal's TERM */
+        }
+        size_t len = strlen(envv[i]) + 1;
+        if (off + len > JOTUN_BOOT_BLOB_MAX) {
+            fprintf(stderr, "[boot] environment does not fit the boot block\n");
+            return -1;
+        }
+        memcpy(&b->blob[off], envv[i], len);
+        off += (uint32_t)len;
+        envc++;
+    }
+    for (int i = 0; i < nextra; i++) {
+        size_t len = strlen(extra[i]) + 1;
+        if (off + len > JOTUN_BOOT_BLOB_MAX) {
+            fprintf(stderr, "[boot] environment does not fit the boot block\n");
+            return -1;
+        }
+        memcpy(&b->blob[off], extra[i], len);
+        off += (uint32_t)len;
+        envc++;
+    }
     if (interactive) {
         const char *term = getenv("TERM");
-        char termvar[64];
+        size_t len;
         snprintf(termvar, sizeof termvar, "TERM=%s",
                  term && term[0] ? term : "xterm-256color");
-        const char *envv[] = {
-            termvar,
-            "PATH=/bin:/sbin:/usr/bin:/usr/sbin",
-            "HOME=/root",
-            "PS1=\\w \\$ ",
-        };
-        for (size_t i = 0; i < sizeof envv / sizeof envv[0]; i++) {
-            size_t len = strlen(envv[i]) + 1;
-            if (off + len > JOTUN_BOOT_BLOB_MAX)
-                break;
-            memcpy(&b->blob[off], envv[i], len);
-            off += (uint32_t)len;
-            envc++;
+        len = strlen(termvar) + 1;
+        if (off + len > JOTUN_BOOT_BLOB_MAX) {
+            fprintf(stderr, "[boot] environment does not fit the boot block\n");
+            return -1;
         }
+        memcpy(&b->blob[off], termvar, len);
+        off += (uint32_t)len;
+        envc++;
     }
     b->envc = envc;
 
@@ -335,34 +400,65 @@ setup_bootinfo(struct guest *gp, int gargc, char **gargv)
     const char *cmdline = gp->manifest.cmdline;
     if (cmdline && cmdline[0]) {
         size_t len = strlen(cmdline);
-        if (off + len <= JOTUN_BOOT_BLOB_MAX) {
-            memcpy(&b->blob[off], cmdline, len);
-            off += (uint32_t)len;
-            cmdlen = (uint32_t)len;
+        if (off + len > JOTUN_BOOT_BLOB_MAX) {
+            fprintf(stderr, "[boot] command line does not fit the boot block\n");
+            return -1;
         }
+        memcpy(&b->blob[off], cmdline, len);
+        off += (uint32_t)len;
+        cmdlen = (uint32_t)len;
     }
     b->cmdline_len = cmdlen;
+
+    /* The initial working directory follows the command line. */
+    uint32_t cwdlen = 0;
+    if (cwd && cwd[0]) {
+        size_t len = strlen(cwd);
+        if (off + len > JOTUN_BOOT_BLOB_MAX) {
+            fprintf(stderr, "[boot] working directory does not fit the "
+                    "boot block\n");
+            return -1;
+        }
+        memcpy(&b->blob[off], cwd, len);
+        off += (uint32_t)len;
+        cwdlen = (uint32_t)len;
+    }
+    b->cwd_len = cwdlen;
+
+    /* The initial user spec follows the working directory. */
+    uint32_t userlen = 0;
+    if (user && user[0]) {
+        size_t len = strlen(user);
+        if (off + len > JOTUN_BOOT_BLOB_MAX) {
+            fprintf(stderr, "[boot] user spec does not fit the boot block\n");
+            return -1;
+        }
+        memcpy(&b->blob[off], user, len);
+        off += (uint32_t)len;
+        userlen = (uint32_t)len;
+    }
+    b->user_len = userlen;
     b->blob_len = off;
 
-    /* List each writable host mount's guest prefix ("/<name>") so the guest
-     * routes writes under it to the host instead of its in-RAM overlay. */
-    uint32_t nrw = 0;
-    for (int mi = 0; mi < gp->manifest.nmount &&
-         nrw < JOTUN_BOOT_RWMOUNT_MAX; mi++) {
+    /* List writable host mounts and out-of-band immutability hints for the
+     * guest's 9P file cache (kept off the 9P2000.L wire). */
+    uint32_t nrw = 0, nimm = 0, nmut = 0;
+    for (int mi = 0; mi < gp->manifest.nmount; mi++) {
         struct manifest_mount *mo = &gp->manifest.mount[mi];
-        if (!mo->is_host || !mo->writable)
-            continue;
-        char *dst = b->rwmount[nrw];
-        dst[0] = '/';
-        size_t j = 0;
-        while (mo->name[j] && j < JOTUN_BOOT_RWMOUNT_LEN - 2) {
-            dst[1 + j] = mo->name[j];
-            j++;
+        if (mo->is_host && mo->writable && nrw < JOTUN_BOOT_RWMOUNT_MAX) {
+            snprintf(b->rwmount[nrw++], JOTUN_BOOT_RWMOUNT_LEN, "/%.62s", mo->name);
         }
-        dst[1 + j] = '\0';
-        nrw++;
+        if (mo->is_host && nmut < JOTUN_BOOT_RWMOUNT_MAX) {
+            snprintf(b->mutmount[nmut++], JOTUN_BOOT_RWMOUNT_LEN, "/%.62s", mo->name);
+        } else if (!mo->is_host && nimm < JOTUN_BOOT_RWMOUNT_MAX) {
+            snprintf(b->immmount[nimm++], JOTUN_BOOT_RWMOUNT_LEN, "/%.62s", mo->name);
+        }
     }
     b->nrwmount = nrw;
+    b->imm_root = imm_root ? 1u : 0u;
+    b->nimmmount = nimm;
+    b->nmutmount = nmut;
+    return 0;
 }
 
 /* 9P doorbell handler: process the T-message in the shared channel and write
@@ -388,6 +484,17 @@ net_service(struct guest *gp)
         return;
     net_handle(gp->netdev, c);
 }
+
+#ifdef JOTUN_USB
+static void
+usb_service(struct guest *gp)
+{
+    struct jotun_usb *c = gpa_to_host(gp, JOTUN_USB_BASE, sizeof(*c));
+    if (!c)
+        return;
+    usb_handle(gp->usbdev, c);
+}
+#endif
 
 /* Turn one manifest rule (strings) into a numeric net_rule. Returns 0, or -1
  * if the CIDR or ports do not parse (the rule is then skipped). */
@@ -526,6 +633,12 @@ run_vcpu(void *arg)
                    && e.mmio.write && e.mmio.address == JOTUN_NET_DOORBELL) {
             net_service(gp);
             continue;
+#ifdef JOTUN_USB
+        } else if (e.reason == VMM_EXIT_REASON_MMIO
+                   && e.mmio.write && e.mmio.address == JOTUN_USB_DOORBELL) {
+            usb_service(gp);
+            continue;
+#endif
         } else if (e.reason == VMM_EXIT_REASON_MMIO
                    && e.mmio.write && e.mmio.address == JOTUN_EVENT_EOI) {
             /* The arm64 guest acknowledges a preemption IRQ here so the backend
@@ -877,10 +990,73 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
         p9ctx = NULL;
     }
 
+    /* The image's run configuration, when it carries one: its entrypoint
+     * arguments, environment and working directory. A manifest init or CLI
+     * arguments still win over the image's command; manifest env lines
+     * override image values by name; a manifest cwd wins over the image's. */
+    struct runconf rcfg;
+    int have_rcfg = 0;
+    memset(&rcfg, 0, sizeof rcfg);
+    if (svctx && p9smolvfs_has_runconf(svctx)) {
+        char *text = NULL;
+        if (p9smolvfs_runconf(svctx, &text) != 0 || !text ||
+            runconf_parse(text, strlen(text), &rcfg) != 0) {
+            fprintf(stderr, "[boot] guest %d: image run configuration is "
+                    "unreadable or malformed\n", gid);
+            free(text);
+            return -1;
+        }
+        free(text);
+        have_rcfg = 1;
+    }
+    if (have_manifest) {
+        for (int i = 0; i < gp->manifest.nenv; i++)
+            if (runconf_set_env(&rcfg, gp->manifest.env[i]) != 0)
+                fprintf(stderr, "[boot] guest %d: ignoring manifest env "
+                        "%s\n", gid, gp->manifest.env[i]);
+    }
+    const char *ecwd = "";
+    if (have_manifest && gp->manifest.cwd[0])
+        ecwd = gp->manifest.cwd;
+    else if (have_rcfg && rcfg.cwd)
+        ecwd = rcfg.cwd;
+    const char *euser = "";
+    if (have_manifest && gp->manifest.user[0])
+        euser = gp->manifest.user;
+    else if (have_rcfg && rcfg.user)
+        euser = rcfg.user;
+
+    int eargc = gargc;
+    char **eargv = gargv;
+    char **rcargv = NULL;
+    if (gargc == 0 && have_rcfg && rcfg.narg > 0) {
+        rcargv = malloc((size_t)(rcfg.narg + 1) * sizeof *rcargv);
+        if (!rcargv) {
+            runconf_free(&rcfg);
+            return -1;
+        }
+        rcargv[0] = (char *)"bin";   /* the guest init selector, as on the CLI */
+        for (int i = 0; i < rcfg.narg; i++)
+            rcargv[i + 1] = rcfg.arg[i];
+        eargc = rcfg.narg + 1;
+        eargv = rcargv;
+    }
+
     /* Load the kernel into RAM now that any bundle is open: a command-line image
-     * overrides, else it is lifted from the bundle, else the historical default. */
-    if (guest_load_kernel(gp, gid, kernel, svctx) != 0) {
+     * overrides, else it is lifted from the bundle, else the historical default.
+     * An image with a run configuration is a container image, so its
+     * boot/kernel is never lifted: the image author must not choose the guest
+     * kernel. */
+    void *kernctx = svctx;
+    if (svctx && p9smolvfs_has_runconf(svctx)) {
+        fprintf(stderr, "[boot] guest %d: container image; kernel comes "
+                "from the host, not the image\n", gid);
+        kernctx = NULL;
+    }
+    if (guest_load_kernel(gp, gid, kernel, kernctx) != 0) {
         fprintf(stderr, "guest %d: failed to load kernel\n", gid);
+        free(rcargv);
+        runconf_free(&rcfg);
         return -1;
     }
 
@@ -888,7 +1064,15 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
      * backend for the interrupt model, and on Linux/arm64 that answer depends on
      * the count (the in-kernel vGIC is wired for a single-vcpu guest). */
     gp->nvcpus = nvcpus;
-    setup_bootinfo(gp, gargc, gargv);
+    if (setup_bootinfo(gp, eargc, eargv, rcfg.env, rcfg.nenv, ecwd,
+                       euser, svctx != NULL) != 0) {
+        fprintf(stderr, "guest %d: failed to build boot block\n", gid);
+        free(rcargv);
+        runconf_free(&rcfg);
+        return -1;
+    }
+    free(rcargv);
+    runconf_free(&rcfg);
 
     /* Build the net policy from the manifest rules. With no rules the provider
      * allows every target; with rules it denies by default. */
@@ -908,6 +1092,28 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
     gp->netdev = netchan
         ? net_init(netchan, rouse_vcpus, gp, &gp->policy, g_vswitch, netname)
         : NULL;
+
+#ifdef JOTUN_USB
+    /* USB takeover provider: combine manifest "usb <vid>:<pid>" rules with
+     * CLI "--usb <vid>:<pid>" rules (attached to guest 0). */
+    struct usb_rule urules[MANIFEST_MAXUSB * 2];
+    int nurules = 0;
+    if (have_manifest) {
+        for (int i = 0; i < gp->manifest.nusb && nurules < MANIFEST_MAXUSB * 2; i++) {
+            urules[nurules].vid = gp->manifest.usb[i].vid;
+            urules[nurules].pid = gp->manifest.usb[i].pid;
+            nurules++;
+        }
+    }
+    if (gid == 0) {
+        for (int i = 0; i < g_ncli_usb && nurules < MANIFEST_MAXUSB * 2; i++)
+            urules[nurules++] = g_cli_usb[i];
+    }
+    struct jotun_usb *usbchan = gpa_to_host(gp, JOTUN_USB_BASE, sizeof(*usbchan));
+    gp->usbdev = (usbchan && nurules > 0)
+        ? usb_init(usbchan, rouse_vcpus, gp, urules, nurules)
+        : NULL;
+#endif
 
     /* Graft mounts make shared read-only trees appear at top-level names in
      * this guest's root, alongside its own tree. Each graft wraps the backend
@@ -980,69 +1186,9 @@ guest_bringup(struct guest *gp, int gid, const char *kernel,
     return 0;
 }
 
-/* Print the version banner, one line, to the given stream. */
-static void
-print_version(FILE *out)
-{
-    fprintf(out, "jotun %s (%s)\n", JOTUN_VERSION, JOTUN_ARCH);
-}
-
-/* Print full usage. Goes to stdout for an explicit --help (exit 0) and to
- * stderr for a usage error (exit 2). */
-static void
-usage(FILE *out, const char *prog)
-{
-    print_version(out);
-    fprintf(out,
-"\n"
-"A hypervisor-hosted sandbox that runs a freestanding guest kernel (libOS),\n"
-"which runs unmodified native Linux binaries. See README.md and doc/.\n"
-"\n"
-"Usage:\n"
-"  %s [-m <manifest>]... [<kernel>] [init-arg...]\n"
-"  %s --version | --help\n"
-"\n"
-"Arguments:\n"
-"  -m <manifest>   Add one guest from a manifest file. Repeatable, up to %d\n"
-"                  guests run side by side, each with its own root and args.\n"
-"  <kernel>        The guest kernel (libOS) image to run. Optional: with none,\n"
-"                  jotun lifts '%s' from the bundle, or finds libos.elf\n"
-"                  beside the binary or in ../libexec/jotun.\n"
-"  init-arg...     For a lone guest with no -m manifest, the init program and\n"
-"                  its arguments (argv[0] is the init program in the bundle).\n"
-"\n"
-"Options:\n"
-"  -h, --help      Show this help and exit.\n"
-"  -V, --version   Show the version and exit.\n"
-"\n"
-"A -m manifest configures a guest declaratively (root, mounts, init, network,\n"
-"command line, pull origin). Without any -m, one guest is configured from the\n"
-"environment variables below, which a manifest overrides per guest.\n"
-"\n"
-"Environment:\n"
-"  JOTUN_MANIFEST  Manifest path for the lone guest (same as a single -m).\n"
-"  JOTUN_BUNDLE    Bundle depot the guest root is served from.\n"
-"  JOTUN_REF       Ref name to resolve in the bundle (default 'root').\n"
-"  JOTUN_KERNEL    Guest kernel image path, overriding auto-detection.\n"
-"  JOTUN_VCPUS     Number of vCPUs, 1 to %d (default 1).\n"
-"  JOTUN_HZ        Preemption-timer rate in ticks/sec. Unset or 0 runs fully\n"
-"                  cooperatively with no timer.\n"
-"  JOTUN_NO_PREEMPT  Set to disable preemption even when a timer runs.\n"
-"  JOTUN_MAX_EXITS   Cap the vCPU exit count (0, the default, is unlimited).\n"
-"  JOTUN_NAME      Network name the guest registers for inter-guest links.\n"
-"  JOTUN_ORIGIN    Signed-pull origin URL to fetch the bundle from.\n"
-"  JOTUN_KEY       Trusted publisher key that a pulled ref must verify against.\n"
-"  JOTUN_CACHE     Local cache directory for a pull.\n"
-"  JOTUN_LABEL     Ref label to resolve for a pull.\n"
-"  JOTUN_DEBUG     Set for verbose vCPU exit tracing.\n",
-            prog, prog, MAX_GUESTS, JOTUN_KERNEL_PATH, MAX_VCPUS);
-}
-
 int
 main(int argc, char **argv)
 {
-    const char *prog = (argc > 0 && argv[0]) ? argv[0] : "jotun";
-
     /* Each -m names one guest's manifest; the first bare argument is the kernel
      * image shared by all guests, and any trailing arguments are the init args
      * for the lone no-manifest guest. With no -m, one guest runs from the
@@ -1054,23 +1200,26 @@ main(int argc, char **argv)
     char *targv[MANIFEST_MAXARG];
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            usage(stdout, prog);
-            return 0;
-        } else if (strcmp(argv[i], "-V") == 0 ||
-                   strcmp(argv[i], "--version") == 0) {
-            print_version(stdout);
-            return 0;
-        } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             if (nmanifests >= MAX_GUESTS) {
                 fprintf(stderr, "too many -m manifests (max %d)\n", MAX_GUESTS);
                 return 1;
             }
             manifests[nmanifests++] = argv[++i];
-        } else if (strcmp(argv[i], "-m") == 0) {
-            fprintf(stderr, "%s: -m needs a manifest path\n", prog);
-            usage(stderr, prog);
-            return 2;
+#ifdef JOTUN_USB
+        } else if (strcmp(argv[i], "--usb") == 0 && i + 1 < argc) {
+            uint16_t vid = 0, pid = 0;
+            if (usb_parse_vidpid(argv[++i], &vid, &pid) != 0) {
+                fprintf(stderr, "invalid --usb value '%s' (expected vid:pid in hex)\n",
+                        argv[i]);
+                return 1;
+            }
+            if (g_ncli_usb < MANIFEST_MAXUSB) {
+                g_cli_usb[g_ncli_usb].vid = vid;
+                g_cli_usb[g_ncli_usb].pid = pid;
+                g_ncli_usb++;
+            }
+#endif
         } else if (!kernel) {
             kernel = argv[i];
         } else if (targc < MANIFEST_MAXARG) {
@@ -1089,6 +1238,22 @@ main(int argc, char **argv)
         if (nvcpus > MAX_VCPUS)
             nvcpus = MAX_VCPUS;
     }
+
+#if !(defined(__APPLE__) && defined(__aarch64__))
+    /* libOS SMP is currently only implemented on arm64/macOS (HVF). On other
+     * platforms, refuse multiple vCPUs unless a non-libOS guest was named. */
+    if (nvcpus > 1) {
+        const char *base = kernel ? strrchr(kernel, '/') : NULL;
+        base = base ? base + 1 : kernel;
+        if (!kernel || strncmp(base, "libos", 5) == 0) {
+            fprintf(stderr,
+                "[jotun] JOTUN_VCPUS=%d: the libOS guest supports one vCPU "
+                "on this platform; unset JOTUN_VCPUS or set JOTUN_VCPUS=1\n",
+                nvcpus);
+            return 1;
+        }
+    }
+#endif
 
     const char *cap_env = getenv("JOTUN_MAX_EXITS");
     max_exits = cap_env ? strtoul(cap_env, NULL, 0) : 0;
@@ -1178,6 +1343,9 @@ main(int argc, char **argv)
     console_restore();
 
     for (int gi = 0; gi < nguests; gi++) {
+#ifdef JOTUN_USB
+        usb_close(guests[gi].usbdev);
+#endif
         net_shutdown(guests[gi].netdev);
         guest_vm_free(&guests[gi]);
     }

@@ -5,6 +5,7 @@
  * optimizer that would rewrite these loops into library calls. If the guest
  * optimization level is ever raised, compile this file with
  * -fno-tree-loop-distribute-patterns (gcc) to keep that guarantee. */
+#include <stdint.h>
 #include "string.h"
 
 void *
@@ -13,6 +14,9 @@ memcpy(void *dst, const void *src, size_t n)
     unsigned char *d = dst;
     const unsigned char *s = src;
 
+    if ((((uintptr_t)d | (uintptr_t)s) & 7) == 0)
+        for (; n >= 8; n -= 8, d += 8, s += 8)
+            *(uint64_t *)d = *(const uint64_t *)s;
     for (size_t i = 0; i < n; i++)
         d[i] = s[i];
     return dst;
@@ -39,6 +43,11 @@ memset(void *dst, int c, size_t n)
 {
     unsigned char *d = dst;
 
+    if (((uintptr_t)d & 7) == 0) {
+        uint64_t w = 0x0101010101010101ULL * (unsigned char)c;
+        for (; n >= 8; n -= 8, d += 8)
+            *(uint64_t *)d = w;
+    }
     for (size_t i = 0; i < n; i++)
         d[i] = (unsigned char)c;
     return dst;

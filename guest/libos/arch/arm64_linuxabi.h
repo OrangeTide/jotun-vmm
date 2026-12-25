@@ -268,6 +268,14 @@ arch_cycles(void)
     return v;
 }
 
+static inline uint64_t
+arch_cycles_hz(void)
+{
+    uint64_t f;
+    __asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 24000000ULL;
+}
+
 /* linux_jump enters a freshly loaded image; linux_resume continues a process
  * from its trapframe (arch/arm64_linuxsys.S). The exception vectors are
  * installed by arch_traps_init at boot, so the SVC trap needs no per-run arming. */

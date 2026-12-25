@@ -2,11 +2,16 @@
  *
  * One directive per line: "key value". Blank lines and lines beginning with
  * '#' are ignored. Keys include bundle, origin, key, ref, subtree, rootfs,
- * mount, net, name, label, console, cmdline, and init (whose value is the whole
- * argument vector). Unknown keys are ignored so the format can grow. */
+ * mount, net, name, label, console, cmdline, cwd, env, and init (whose value
+ * is the whole argument vector). Unknown keys are ignored so the format can
+ * grow. */
 #include "manifest.h"
+#ifdef JOTUN_USB
+#include "usb.h"
+#endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void
@@ -16,6 +21,86 @@ copy_field(char *dst, size_t cap, const char *src)
     for (; src[i] && i < cap - 1; i++)
         dst[i] = src[i];
     dst[i] = '\0';
+}
+
+/* Expand a leading "~" (followed by '/' or NUL) to $HOME, and $VAR / ${VAR}
+ * references to host environment variables ($$ yields a literal '$'). Used for
+ * host path fields so manifests need not hardcode usernames or home paths. */
+static void
+expand_field(char *dst, size_t cap, const char *src)
+{
+    size_t o = 0;
+    const char *p = src;
+
+    if (cap == 0)
+        return;
+    if (p[0] == '~' && (p[1] == '/' || p[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            for (size_t i = 0; home[i] && o < cap - 1; i++)
+                dst[o++] = home[i];
+            p++;
+        }
+    }
+    while (*p && o < cap - 1) {
+        if (*p == '$') {
+            if (p[1] == '$') {
+                dst[o++] = '$';
+                p += 2;
+                continue;
+            }
+            const char *ns = NULL, *ne = NULL;
+            const char *after = NULL;
+            if (p[1] == '{') {
+                const char *close = strchr(p + 2, '}');
+                if (close && close > p + 2) {
+                    ns = p + 2;
+                    ne = close;
+                    after = close + 1;
+                }
+            } else if ((p[1] >= 'A' && p[1] <= 'Z') ||
+                       (p[1] >= 'a' && p[1] <= 'z') || p[1] == '_') {
+                ns = p + 1;
+                ne = ns + 1;
+                while ((*ne >= 'A' && *ne <= 'Z') ||
+                       (*ne >= 'a' && *ne <= 'z') ||
+                       (*ne >= '0' && *ne <= '9') || *ne == '_')
+                    ne++;
+                after = ne;
+            }
+            if (ns && ne > ns && (size_t)(ne - ns) < 128) {
+                char name[128];
+                memcpy(name, ns, (size_t)(ne - ns));
+                name[ne - ns] = '\0';
+                const char *val = getenv(name);
+                if (val) {
+                    for (size_t i = 0; val[i] && o < cap - 1; i++)
+                        dst[o++] = val[i];
+                }
+                p = after;
+                continue;
+            }
+        }
+        dst[o++] = *p++;
+    }
+    dst[o] = '\0';
+}
+
+/* Whether s[0..n) is a valid environment variable name. */
+static int
+valid_env_name(const char *s, size_t n)
+{
+    if (n == 0)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        int alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    c == '_';
+        int digit = c >= '0' && c <= '9';
+        if (!alpha && !(digit && i > 0))
+            return 0;
+    }
+    return 1;
 }
 
 /* Trim leading whitespace and a trailing newline in place. */
@@ -104,7 +189,7 @@ manifest_load(const char *path, struct manifest *m)
                  * source is a bundle depot with a ref and optional subtree. */
                 if (strncmp(tok[1], "host:", 5) == 0) {
                     mo->is_host = 1;
-                    copy_field(mo->bundle, sizeof mo->bundle, tok[1] + 5);
+                    expand_field(mo->bundle, sizeof mo->bundle, tok[1] + 5);
                     /* A trailing "rw" token marks the host mount writable, so
                      * the guest's writes land on the host directory. Any other
                      * following token (or none) leaves it read-only. */
@@ -113,7 +198,7 @@ manifest_load(const char *path, struct manifest *m)
                             mo->writable = 1;
                 } else {
                     mo->is_host = 0;
-                    copy_field(mo->bundle, sizeof mo->bundle, tok[1]);
+                    expand_field(mo->bundle, sizeof mo->bundle, tok[1]);
                     copy_field(mo->ref, sizeof mo->ref,
                                nt >= 3 ? tok[2] : "root");
                     copy_field(mo->subtree, sizeof mo->subtree,
@@ -121,11 +206,11 @@ manifest_load(const char *path, struct manifest *m)
                 }
             }
         } else if (strcmp(key, "bundle") == 0) {
-            copy_field(m->bundle, sizeof m->bundle, val);
+            expand_field(m->bundle, sizeof m->bundle, val);
         } else if (strcmp(key, "origin") == 0) {
             copy_field(m->origin, sizeof m->origin, val);
         } else if (strcmp(key, "key") == 0) {
-            copy_field(m->key, sizeof m->key, val);
+            expand_field(m->key, sizeof m->key, val);
         } else if (strcmp(key, "label") == 0) {
             copy_field(m->label, sizeof m->label, val);
         } else if (strcmp(key, "name") == 0) {
@@ -140,7 +225,7 @@ manifest_load(const char *path, struct manifest *m)
              * sits at "/" and its absolute symlinks resolve correctly. The
              * kernel then comes from the command-line image. */
             if (strncmp(val, "host:", 5) == 0)
-                copy_field(m->rootfs, sizeof m->rootfs, val + 5);
+                expand_field(m->rootfs, sizeof m->rootfs, val + 5);
         } else if (strcmp(key, "cmdline") == 0) {
             /* "cmdline <string>": the kernel command line the guest exposes as
              * /proc/cmdline. The whole value (which may contain spaces) is kept
@@ -151,6 +236,38 @@ manifest_load(const char *path, struct manifest *m)
              * terminal so the init program gets an interactive tty. */
             if (strcmp(val, "interactive") == 0)
                 m->interactive = 1;
+#ifdef JOTUN_USB
+        } else if (strcmp(key, "usb") == 0) {
+            /* "usb <vid>:<pid>" or "usb allow <vid>:<pid>". */
+            char *p = val;
+            if (strncmp(p, "allow", 5) == 0 && (p[5] == ' ' || p[5] == '\t')) {
+                p += 5;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+            }
+            uint16_t vid = 0, pid = 0;
+            if (m->nusb < MANIFEST_MAXUSB && usb_parse_vidpid(p, &vid, &pid) == 0) {
+                m->usb[m->nusb].vid = vid;
+                m->usb[m->nusb].pid = pid;
+                m->nusb++;
+            }
+#endif
+        } else if (strcmp(key, "cwd") == 0) {
+            /* "cwd <path>": the init program's working directory. The whole
+             * trimmed value is the path. */
+            copy_field(m->cwd, sizeof m->cwd, val);
+        } else if (strcmp(key, "user") == 0) {
+            /* "user <spec>": initial user ("uid[:gid]" or "user[:group]"). */
+            copy_field(m->user, sizeof m->user, val);
+        } else if (strcmp(key, "env") == 0) {
+            /* "env NAME=value": one environment entry for the init program.
+             * Invalid lines are ignored, matching the tolerant parser. */
+            const char *eq = strchr(val, '=');
+            if (eq && valid_env_name(val, (size_t)(eq - val)) &&
+                m->nenv < MANIFEST_MAXENV) {
+                copy_field(m->env[m->nenv], sizeof m->env[0], val);
+                m->nenv++;
+            }
         } else if (strcmp(key, "init") == 0) {
             /* Tokenize the rest into the argument vector. */
             char *p = val;
