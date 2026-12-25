@@ -39,7 +39,7 @@ Working today:
   (macos/arm64), guest architecture equal to the host.
 - A guest libOS that runs unmodified, dynamically linked glibc and static musl
   Linux binaries with real privilege separation (ring 3 / EL0) and preemption.
-  Around 100 syscalls: a VFS, per-process paging, `fork`/threads/`futex`,
+  Around 167 syscalls: a VFS, per-process paging, `fork`/threads/`futex`,
   signals, pipes, `epoll`/`eventfd`, `splice`, and in-guest AF_UNIX sockets.
 - Host filesystem mounts over 9P (read-only and writable), so a guest process
   reads the host toolchain and writes build output to the host. The guest root
@@ -115,14 +115,31 @@ make linux-smoke EXAMPLE_BIN_DIR=a64bins    # macos/arm64 (uses pre-built arm64 
 On Linux this needs `/dev/kvm` access (see KVM permissions below); macOS needs no
 `sudo`. That is the only step that differs between platforms.
 
-To try a real userland rather than the test binaries, point the guest root at an
-extracted distro rootfs (a minimal Alpine or Debian image, or an exported
-container) and run its shell. Add `console interactive` to the manifest for a
-live shell prompt you can type at. The `doc/sandbox-build.md` "Running a distro
-rootfs" and "An interactive shell" sections walk through it. That doc is also the
-full per-platform guide, including running your own binaries.
+To boot a real distro userland rather than the test binaries, import an OCI
+image with `joci` and run its shell. This pulls Alpine from Docker Hub and drops
+you at an interactive prompt:
 
 ```sh
+make joci                                       # build the OCI importer
+./joci pull -d depot alpine:3.21                # pull the image into ./depot
+printf 'bundle %s/depot\nref root\nconsole interactive\n' "$PWD" > alpine.manifest
+./jotun -m alpine.manifest libos.elf            # boot an interactive shell
+```
+
+`console interactive` wires the guest console to your terminal, so you land at a
+live `/ #` prompt you can type at, and `exit` shuts the guest down. The kernel
+comes from the host `libos.elf`, not the image. `joci` also imports a local OCI
+image layout (`joci import -d depot <layout>`), not just a registry pull, and the
+guest root can come straight from an extracted rootfs with `rootfs host:<path>`.
+The `doc/sandbox-build.md` "Running a distro rootfs" and "An interactive shell"
+sections cover both, and that doc is the full per-platform guide, including
+running your own binaries.
+
+To install `jotun`, `libos.elf`, and the man page under `~/.local` (override the
+root with `PREFIX=`; `make uninstall` reverses it), or to clean the tree:
+
+```sh
+make install
 make clean
 ```
 
@@ -138,6 +155,11 @@ make clean
 JOTUN_DEBUG=1 ./jotun
 JOTUN_MAX_EXITS=1000 ./jotun
 ```
+
+These are host-side switches and are not forwarded into the guest; `JOTUN_DEBUG`
+controls VMM exit tracing only. For libOS boot, shutdown, and process-exit
+diagnostics from inside the guest, pass `cmdline debug` (or `jotun.debug`) in the
+manifest, or set the guest environment with `env JOTUN_DEBUG=1`.
 
 ### KVM permissions (Linux)
 
