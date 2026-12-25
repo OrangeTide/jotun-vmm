@@ -942,6 +942,7 @@ static int may_search_path(const char *key, int use_real);
 static uint64_t dirc_gen;               /* see dir_meta */
 static int walk_key(char *key, size_t n, int follow, int use_real);
 static int is_owner(uint32_t fuid);
+static int in_supp_groups(const struct lshared *sh, uint32_t gid);
 static uint32_t fd_file_mode(struct lfd *f, uint32_t *uid, uint32_t *gid);
 static int may_parent_write(const char *key, uint32_t *puid, uint32_t *pmode);
 static int may_sticky_remove(uint32_t dir_uid, uint32_t dir_mode, uint32_t ent_uid);
@@ -1330,6 +1331,228 @@ image_top(const struct elf_info *exe, const struct elf_info *interp)
     return top;
 }
 
+/* System V shared memory.
+ *
+ * A segment owns one reference on each of its frames, taken when it is created,
+ * so its contents outlive every process that attaches it. Attaching maps those
+ * frames as VR_SHARED pages, which fork shares and never copies. shmatts records
+ * who has what mapped, as Linux does with its VMAs: a fork duplicates the
+ * records, and unmapping part of an attachment trims or splits one. The count of
+ * records naming a segment is its shm_nattch. All under the giant lock. */
+#define SHM_NSEG    128                 /* shmmni */
+#define SHM_SEQ_MAX (0x7fffffff / SHM_NSEG)
+
+#define IPC_CREAT   01000
+#define IPC_EXCL    02000
+#define IPC_RMID    0
+#define IPC_SET     1
+#define IPC_STAT    2
+#define IPC_INFO    3
+#define IPC_64      0x100               /* accepted and implied */
+#define SHM_LOCK    11
+#define SHM_UNLOCK  12
+#define SHM_STAT    13
+#define SHM_INFO    14
+#define SHM_STAT_ANY 15
+#define SHM_RDONLY  010000
+#define SHM_RND     020000
+#define SHM_REMAP   040000
+#define SHM_EXEC    0100000
+#define SHM_DEST    01000               /* mode bit: removed, waiting for detaches */
+#define SHM_LOCKED  02000               /* mode bit: recorded; nothing here swaps */
+
+struct shmseg {
+    int       used;
+    int       key;                      /* 0 (IPC_PRIVATE) once removed */
+    int       name;                     /* the key it was made with, for maps */
+    uint32_t  seq;                      /* makes a reused slot a different id */
+    uint32_t  uid, gid, cuid, cgid;
+    uint32_t  mode;                     /* 0777 plus SHM_DEST, SHM_LOCKED */
+    uint64_t  size;                     /* as requested; the mapping is whole pages */
+    uint64_t  npages;
+    uint64_t *frames;
+    uint32_t  nattch;
+    int       cpid, lpid;
+    uint64_t  atime, dtime, ctime;
+};
+static struct shmseg shmsegs[SHM_NSEG];
+
+struct shmatt {
+    vmspace_t as;
+    uint64_t  base;                     /* what shmat returned; shmdt's key */
+    uint64_t  lo, hi;                   /* the part still mapped */
+    int       seg;
+    int       rdonly;                   /* mprotect may not add write */
+};
+static struct shmatt *shmatts;
+static int nshmatt, shmatt_cap;
+
+static int
+shm_id(int i)
+{
+    return (int)(shmsegs[i].seq * SHM_NSEG) + i;
+}
+
+/* The slot id names, or -1. */
+static int
+shm_find(long id)
+{
+    id = (long)(int)id;
+    if (id < 0)
+        return -1;
+    int i = (int)(id % SHM_NSEG);
+    return shmsegs[i].used && shm_id(i) == id ? i : -1;
+}
+
+/* Whether the caller has the access in want (ACC_* bits) to s. The creator
+ * counts as an owner, and root passes, execute included. */
+static int
+shm_may(const struct shmseg *s, int want)
+{
+    const struct lshared *sh = lproc_cur->sh;
+    uint32_t m = s->mode;
+
+    if (sh->euid == 0)
+        return 1;
+    if (sh->euid == s->uid || sh->euid == s->cuid)
+        m >>= 6;
+    else if (sh->egid == s->gid || sh->egid == s->cgid ||
+             in_supp_groups(sh, s->gid) || in_supp_groups(sh, s->cgid))
+        m >>= 3;
+    return (want & ~(int)(m & 7)) == 0;
+}
+
+static int
+shm_owner(const struct shmseg *s)
+{
+    uint32_t euid = lproc_cur->sh->euid;
+    return euid == 0 || euid == s->uid || euid == s->cuid;
+}
+
+/* Release the segment's own references. Attached pages keep theirs. */
+static void
+shm_free(struct shmseg *s)
+{
+    for (uint64_t i = 0; i < s->npages; i++)
+        phys_free(s->frames[i]);
+    kfree(s->frames);
+    s->frames = NULL;
+    s->used = 0;
+}
+
+/* Make room for n more records, so that adding them cannot fail. */
+static int
+shmatt_reserve(int n)
+{
+    if (nshmatt + n <= shmatt_cap)
+        return 0;
+    int cap = shmatt_cap ? shmatt_cap : 32;
+    while (cap < nshmatt + n)
+        cap *= 2;
+    struct shmatt *a = kmalloc((size_t)cap * sizeof *a);
+    if (!a)
+        return -1;
+    if (nshmatt)
+        memcpy(a, shmatts, (size_t)nshmatt * sizeof *a);
+    if (shmatts)
+        kfree(shmatts);
+    shmatts = a;
+    shmatt_cap = cap;
+    return 0;
+}
+
+/* Delete record i (the last one takes its place), and the segment with it if
+ * that was the last attachment of a removed one. */
+static void
+shmatt_del(int i)
+{
+    struct shmseg *s = &shmsegs[shmatts[i].seg];
+
+    shmatts[i] = shmatts[--nshmatt];
+    s->nattch--;
+    s->dtime = fs_stamp();
+    s->lpid = lproc_cur->sh->pid;
+    if (s->nattch == 0 && (s->mode & SHM_DEST))
+        shm_free(s);
+}
+
+/* [lo, hi) of the running space is about to be unmapped or replaced. The caller
+ * has reserved a record: a hole splits one attachment in two, and at most one
+ * attachment can contain the whole of the range with room on both sides. */
+static void
+shm_unmapped(uint64_t lo, uint64_t hi)
+{
+    for (int i = nshmatt - 1; i >= 0; i--) {
+        struct shmatt *a = &shmatts[i];
+        if (a->as != cur_vmspace || hi <= a->lo || lo >= a->hi)
+            continue;
+        if (lo <= a->lo && hi >= a->hi) {
+            shmatt_del(i);
+        } else if (lo <= a->lo) {
+            a->lo = hi;
+        } else if (hi >= a->hi) {
+            a->hi = lo;
+        } else {
+            struct shmatt *b = &shmatts[nshmatt++];
+            *b = *a;
+            b->lo = hi;
+            a->hi = lo;
+            shmsegs[a->seg].nattch++;
+        }
+    }
+}
+
+/* A forked child has everything its parent has. */
+static int
+shm_fork(vmspace_t from, vmspace_t to)
+{
+    int n = 0, had = nshmatt;
+
+    for (int i = 0; i < had; i++)
+        n += shmatts[i].as == from;
+    if (n == 0)
+        return 0;
+    if (shmatt_reserve(n) != 0)
+        return -1;
+    for (int i = 0; i < had; i++)
+        if (shmatts[i].as == from) {
+            shmatts[nshmatt] = shmatts[i];
+            shmatts[nshmatt++].as = to;
+            shmsegs[shmatts[i].seg].nattch++;
+        }
+    return 0;
+}
+
+/* as is going away: at exit, exec, or a failed fork. */
+static void
+shm_detach_all(vmspace_t as)
+{
+    for (int i = nshmatt - 1; i >= 0; i--)
+        if (shmatts[i].as == as)
+            shmatt_del(i);
+}
+
+/* Whether [lo, hi) touches a read-only attachment, which stays that way. */
+static int
+shm_rdonly_in(uint64_t lo, uint64_t hi)
+{
+    for (int i = 0; i < nshmatt; i++)
+        if (shmatts[i].as == cur_vmspace && shmatts[i].rdonly &&
+            lo < shmatts[i].hi && hi > shmatts[i].lo)
+            return 1;
+    return 0;
+}
+
+/* The segment mapped at va in as, or NULL. For /proc/<pid>/maps. */
+static const struct shmseg *
+shm_at(vmspace_t as, uint64_t va)
+{
+    for (int i = 0; i < nshmatt; i++)
+        if (shmatts[i].as == as && va >= shmatts[i].lo && va < shmatts[i].hi)
+            return &shmsegs[shmatts[i].seg];
+    return NULL;
+}
+
 /* Drop the page at va. Faults on other cpus do not take the giant lock, so the
  * table's lock is what keeps one from replacing the frame (COW) underneath. */
 static void
@@ -1348,8 +1571,11 @@ map_user(uint64_t lo, uint64_t hi, int prot, int tag)
 {
     int fresh = vr_empty(ranges, lo, hi);
 
-    if (vr_set(ranges, lo, hi, prot, tag) != 0)
+    if ((!fresh && shmatt_reserve(1) != 0) ||
+        vr_set(ranges, lo, hi, prot, tag) != 0)
         return -1;
+    if (!fresh)
+        shm_unmapped(lo, hi);
     /* The old pages may be filled again before they are all dropped, by a thread
      * using memory that is being replaced under it. It gets either content. */
     for (uint64_t p = lo; !fresh && p < hi; p += PAGE_SIZE)
@@ -1363,8 +1589,9 @@ unmap_user(uint64_t lo, uint64_t hi)
 {
     if (vr_empty(ranges, lo, hi))
         return 0;
-    if (vr_clear(ranges, lo, hi) != 0)
+    if (shmatt_reserve(1) != 0 || vr_clear(ranges, lo, hi) != 0)
         return -1;
+    shm_unmapped(lo, hi);
     for (uint64_t p = lo; p < hi; p += PAGE_SIZE)
         unmap_page(p);
     return 0;
@@ -1594,6 +1821,15 @@ shmap_drop_as(vmspace_t as)
     }
 }
 
+/* Free an address space no thread runs in, with what is recorded against it. */
+static void
+space_free(vmspace_t as)
+{
+    shmap_drop_as(as);
+    shm_detach_all(as);
+    vmspace_destroy(as);
+}
+
 static long
 do_msync(uint64_t addr, uint64_t len, int flags)
 {
@@ -1640,6 +1876,8 @@ do_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
     uint64_t hi = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     if (down && addr >= LINUX_STACK_BOTTOM)
         addr = LINUX_STACK_BOTTOM;      /* a loader making the stack executable */
+    if ((prot & PROT_WRITE) && shm_rdonly_in(addr, hi))
+        return -LERR_ACCES;
     return protect_user(addr, hi, (int)(prot & ~(uint64_t)PROT_SEM)) != 0
                ? -LERR_NOMEM : 0;
 }
@@ -1799,6 +2037,261 @@ guest_ram(void)
 {
     uint64_t ram = boot_ram_size();
     return ram < VM_RAM_SIZE ? VM_RAM_SIZE : ram;
+}
+
+static long
+do_shmget(long key, uint64_t size, long flags)
+{
+    int slot = -1;
+
+    key = (long)(int)key;
+    for (int i = 0; i < SHM_NSEG; i++) {
+        struct shmseg *s = &shmsegs[i];
+        if (!s->used) {
+            if (slot < 0)
+                slot = i;
+            continue;
+        }
+        if (key == 0 || s->key != key)
+            continue;
+        if ((flags & IPC_CREAT) && (flags & IPC_EXCL))
+            return -LERR_EXIST;
+        if (size > s->size)
+            return -LERR_INVAL;
+        if (!shm_may(s, (int)((flags >> 6 | flags >> 3 | flags) & 7)))
+            return -LERR_ACCES;
+        return shm_id(i);
+    }
+    if (key != 0 && !(flags & IPC_CREAT))
+        return -LERR_NOENT;
+    if (size == 0 || size > guest_ram())
+        return -LERR_INVAL;
+    if (slot < 0)
+        return -LERR_NOSPC;
+
+    /* Every frame is allocated now, zeroed, so that all attachments find the
+     * same one. Refuse a size that cannot fit before draining the pool for it. */
+    uint64_t np = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (np > phys_free_pages())
+        return -LERR_NOMEM;
+    uint64_t *fr = kmalloc(np * sizeof *fr);
+    if (!fr)
+        return -LERR_NOMEM;
+    for (uint64_t i = 0; i < np; i++) {
+        fr[i] = phys_alloc();
+        if (!fr[i]) {
+            while (i-- > 0)
+                phys_free(fr[i]);
+            kfree(fr);
+            return -LERR_NOMEM;
+        }
+    }
+
+    const struct lshared *sh = lproc_cur->sh;
+    struct shmseg *s = &shmsegs[slot];
+    uint32_t seq = s->ctime ? (s->seq + 1) % SHM_SEQ_MAX : 0;
+    memset(s, 0, sizeof *s);
+    s->used = 1;
+    s->key = s->name = (int)key;
+    s->seq = seq;
+    s->uid = s->cuid = sh->euid;
+    s->gid = s->cgid = sh->egid;
+    s->mode = (uint32_t)flags & 0777;
+    s->size = size;
+    s->npages = np;
+    s->frames = fr;
+    s->cpid = sh->pid;
+    s->ctime = fs_stamp();
+    return shm_id(slot);
+}
+
+static long
+do_shmat(long id, uint64_t addr, long flags)
+{
+    int rdonly = (flags & SHM_RDONLY) != 0;
+    int prot = PROT_READ | (rdonly ? 0 : PROT_WRITE);
+    int want = ACC_R | (rdonly ? 0 : ACC_W);
+    int i = shm_find(id);
+
+    if (i < 0)
+        return -LERR_INVAL;
+    struct shmseg *s = &shmsegs[i];
+    if (flags & SHM_EXEC) {
+        prot |= PROT_EXEC;
+        want |= ACC_X;
+    }
+    if (addr & (PAGE_SIZE - 1)) {
+        if (!(flags & SHM_RND))
+            return -LERR_INVAL;
+        addr &= ~(PAGE_SIZE - 1);
+    }
+    if (addr == 0 && (flags & SHM_REMAP))
+        return -LERR_INVAL;
+    if (!shm_may(s, want))
+        return -LERR_ACCES;
+
+    uint64_t n = s->npages * PAGE_SIZE;
+    if (addr) {
+        if (addr < VM_USER_LO || addr >= LINUX_MMAP_TOP ||
+            n > LINUX_MMAP_TOP - addr)
+            return -LERR_INVAL;
+        if (!(flags & SHM_REMAP) && !vr_empty(ranges, addr, addr + n))
+            return -LERR_INVAL;
+    } else {
+        uint64_t floor = (ranges->brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        addr = vr_gap(ranges, floor, LINUX_MMAP_TOP, n);
+        if (addr == 0)
+            return -LERR_NOMEM;
+    }
+
+    /* Two records: this attachment, and a split if SHM_REMAP punches a hole. The
+     * new one counts first, so replacing the last attachment of a removed segment
+     * with another of the same segment does not free it. */
+    if (shmatt_reserve(2) != 0)
+        return -LERR_NOMEM;
+    s->nattch++;
+    if (flags & SHM_REMAP)
+        shmap_drop_range(cur_vmspace, addr, addr + n);
+    int bad = map_user(addr, addr + n, prot, VR_SHARED) != 0;
+    shmatts[nshmatt++] = (struct shmatt){ cur_vmspace, addr, addr, addr + n, i,
+                                          rdonly };
+    for (uint64_t p = 0; !bad && p < s->npages; p++) {
+        if (phys_ref(s->frames[p]) != 0) {
+            bad = 1;
+        } else if (vmspace_map(cur_vmspace, addr + p * PAGE_SIZE, s->frames[p],
+                               prot) != 0) {
+            phys_unref(s->frames[p]);
+            bad = 1;
+        }
+    }
+    if (bad) {
+        /* If even this fails the pages stay, and so must the record. */
+        (void)unmap_user(addr, addr + n);
+        return -LERR_NOMEM;
+    }
+    s->atime = fs_stamp();
+    s->lpid = lproc_cur->sh->pid;
+    return (long)addr;
+}
+
+/* Detach what shmat returned as addr, or as much of it as is still mapped. */
+static long
+do_shmdt(uint64_t addr)
+{
+    int found = 0;
+
+    for (int i = nshmatt - 1; i >= 0; i--) {
+        if (i >= nshmatt || shmatts[i].as != cur_vmspace || shmatts[i].base != addr)
+            continue;
+        found = 1;
+        if (unmap_user(shmatts[i].lo, shmatts[i].hi) != 0)
+            return -LERR_NOMEM;
+    }
+    return found ? 0 : -LERR_INVAL;
+}
+
+/* struct shmid64_ds, the same on both arches. */
+struct lshmid_ds {
+    int32_t  key;
+    uint32_t uid, gid, cuid, cgid, mode;
+    uint16_t seq, pad0;
+    uint32_t pad1;
+    uint64_t unused0[2];
+    uint64_t segsz;
+    int64_t  atime, dtime, ctime;
+    int32_t  cpid, lpid;
+    uint64_t nattch;
+    uint64_t unused1[2];
+};
+_Static_assert(sizeof(struct lshmid_ds) == 112, "shmid64_ds layout");
+
+static long
+do_shmctl(long id, int cmd, uint64_t ubuf)
+{
+    cmd &= ~IPC_64;
+
+    if (cmd == IPC_INFO || cmd == SHM_INFO) {
+        int top = 0, count = 0;
+        uint64_t pages = 0;
+        for (int i = 0; i < SHM_NSEG; i++)
+            if (shmsegs[i].used) {
+                top = i;
+                count++;
+                pages += shmsegs[i].npages;
+            }
+        /* shminfo64: shmmax, shmmin, shmmni, shmseg, shmall, 4 unused.
+         * shm_info: used_ids, shm_tot, shm_rss, shm_swp, 2 unused. */
+        uint64_t lim[9] = { guest_ram(), 1, SHM_NSEG, SHM_NSEG,
+                            guest_ram() / PAGE_SIZE };
+        uint64_t use[6] = { (uint64_t)count, pages, pages };
+        long e = cmd == IPC_INFO ? copy_to_user(ubuf, lim, sizeof lim)
+                                 : copy_to_user(ubuf, use, sizeof use);
+        return e < 0 ? e : top;
+    }
+
+    int stat_index = cmd == SHM_STAT || cmd == SHM_STAT_ANY;
+    int i = stat_index ? (int)id : shm_find(id);
+    if (i < 0 || i >= SHM_NSEG || !shmsegs[i].used)
+        return -LERR_INVAL;
+    struct shmseg *s = &shmsegs[i];
+    struct lshmid_ds ds;
+
+    switch (cmd) {
+    case IPC_STAT:
+    case SHM_STAT:
+    case SHM_STAT_ANY: {
+        if (cmd != SHM_STAT_ANY && !shm_may(s, ACC_R))
+            return -LERR_ACCES;
+        memset(&ds, 0, sizeof ds);
+        ds.key = s->key;
+        ds.uid = s->uid;
+        ds.gid = s->gid;
+        ds.cuid = s->cuid;
+        ds.cgid = s->cgid;
+        ds.mode = s->mode;
+        ds.seq = (uint16_t)s->seq;
+        ds.segsz = s->size;
+        ds.atime = (int64_t)s->atime;
+        ds.dtime = (int64_t)s->dtime;
+        ds.ctime = (int64_t)s->ctime;
+        ds.cpid = s->cpid;
+        ds.lpid = s->lpid;
+        ds.nattch = s->nattch;
+        long e = copy_to_user(ubuf, &ds, sizeof ds);
+        return e < 0 ? e : stat_index ? shm_id(i) : 0;
+    }
+    case IPC_SET: {
+        long e = copy_from_user(&ds, ubuf, sizeof ds);
+        if (e < 0)
+            return e;
+        if (!shm_owner(s))
+            return -LERR_PERM;
+        if (ds.uid == (uint32_t)-1 || ds.gid == (uint32_t)-1)
+            return -LERR_INVAL;
+        s->uid = ds.uid;
+        s->gid = ds.gid;
+        s->mode = (s->mode & ~0777u) | (ds.mode & 0777);
+        s->ctime = fs_stamp();
+        return 0;
+    }
+    case IPC_RMID:
+        if (!shm_owner(s))
+            return -LERR_PERM;
+        /* Gone from the key space now; the memory goes with the last detach. */
+        s->key = 0;
+        s->mode |= SHM_DEST;
+        if (s->nattch == 0)
+            shm_free(s);
+        return 0;
+    case SHM_LOCK:
+    case SHM_UNLOCK:
+        if (!shm_owner(s))
+            return -LERR_PERM;
+        s->mode = cmd == SHM_LOCK ? s->mode | SHM_LOCKED : s->mode & ~SHM_LOCKED;
+        return 0;
+    default:
+        return -LERR_INVAL;
+    }
 }
 
 /* fds 0,1,2 are the console; higher fds are 9P-backed. */
@@ -2469,13 +2962,17 @@ proc_stat_leaf(const char *key, uint64_t *ino, char *linkbuf, size_t linkcap)
         strcmp(sub, "version") == 0 || strcmp(sub, "filesystems") == 0)
         return PROC_REG;
 
-    if (strcmp(sub, "sys") == 0 || strcmp(sub, "sys/kernel") == 0)
+    if (strcmp(sub, "sys") == 0 || strcmp(sub, "sys/kernel") == 0 ||
+        strcmp(sub, "sysvipc") == 0)
         return PROC_DIR;
+    if (strcmp(sub, "sysvipc/shm") == 0)
+        return PROC_REG;
     if (strncmp(sub, "sys/kernel/", 11) == 0) {
         const char *k = sub + 11;
         if (strcmp(k, "ostype") == 0 || strcmp(k, "osrelease") == 0 ||
             strcmp(k, "hostname") == 0 || strcmp(k, "pid_max") == 0 ||
-            strcmp(k, "ngroups_max") == 0)
+            strcmp(k, "ngroups_max") == 0 || strcmp(k, "shmmax") == 0 ||
+            strcmp(k, "shmall") == 0 || strcmp(k, "shmmni") == 0)
             return PROC_REG;
         return PROC_NONE;
     }
@@ -2858,6 +3355,25 @@ proc_generate(const char *key, struct pgen *g)
                     (unsigned long long)guest_epoch(), total, running, blocked);
         return 0;
     }
+    if (strcmp(sub, "sysvipc/shm") == 0) {
+        pgen_printf(g, "       key      shmid perms                  size  cpid  lpid "
+                       "nattch   uid   gid  cuid  cgid      atime      dtime      "
+                       "ctime                   rss                  swap\n");
+        for (int i = 0; i < SHM_NSEG; i++) {
+            const struct shmseg *s = &shmsegs[i];
+            if (!s->used)
+                continue;
+            pgen_printf(g, "%10d %10d  %4o %21llu %5u %5u  %5u %5u %5u %5u %5u ",
+                        s->key, shm_id(i), s->mode, (unsigned long long)s->size,
+                        (unsigned)s->cpid, (unsigned)s->lpid, s->nattch,
+                        s->uid, s->gid, s->cuid, s->cgid);
+            pgen_printf(g, "%10llu %10llu %10llu %21llu %21u\n",
+                        (unsigned long long)s->atime, (unsigned long long)s->dtime,
+                        (unsigned long long)s->ctime,
+                        (unsigned long long)(s->npages * PAGE_SIZE), 0u);
+        }
+        return 0;
+    }
     if (strncmp(sub, "sys/kernel/", 11) == 0) {
         const char *k = sub + 11;
         if (strcmp(k, "ostype") == 0) {
@@ -2878,6 +3394,18 @@ proc_generate(const char *key, struct pgen *g)
         }
         if (strcmp(k, "ngroups_max") == 0) {
             pgen_printf(g, "65536\n");
+            return 0;
+        }
+        if (strcmp(k, "shmmax") == 0) {
+            pgen_printf(g, "%llu\n", (unsigned long long)guest_ram());
+            return 0;
+        }
+        if (strcmp(k, "shmall") == 0) {
+            pgen_printf(g, "%llu\n", (unsigned long long)(guest_ram() / PAGE_SIZE));
+            return 0;
+        }
+        if (strcmp(k, "shmmni") == 0) {
+            pgen_printf(g, "%d\n", SHM_NSEG);
             return 0;
         }
         return -LERR_NOENT;
@@ -2994,7 +3522,15 @@ proc_generate(const char *key, struct pgen *g)
         for (int i = 0; t && i < t->n; i++) {
             const struct vrange *v = &t->r[i];
             const char *name = "";
-            if (v->tag == VR_IMAGE)
+            char sysv[32];
+            const struct shmseg *seg = v->tag == VR_SHARED
+                                           ? shm_at(sh->vmspace, v->lo) : NULL;
+            if (seg) {
+                /* Linux backs these with an unlinked file, hence "deleted". */
+                snprintf(sysv, sizeof sysv, "/SYSV%08x (deleted)",
+                         (unsigned)seg->name);
+                name = sysv;
+            } else if (v->tag == VR_IMAGE)
                 name = sh->interp_hi > sh->interp_lo && v->lo >= sh->interp_lo
                            ? sh->interp_path : sh->exe;
             else if (v->tag == VR_HEAP)
@@ -8831,6 +9367,7 @@ proc_getdents(struct lfd *f, uint8_t *out, unsigned long used,
         { "cmdline", DT_REG }, { "cpuinfo", DT_REG }, { "meminfo", DT_REG },
         { "stat", DT_REG }, { "uptime", DT_REG }, { "loadavg", DT_REG },
         { "version", DT_REG }, { "filesystems", DT_REG }, { "sys", DT_DIR },
+        { "sysvipc", DT_DIR },
     };
     static const struct { const char *name; int dtype; } sys_ents[] = {
         { "kernel", DT_DIR },
@@ -8838,6 +9375,7 @@ proc_getdents(struct lfd *f, uint8_t *out, unsigned long used,
     static const struct { const char *name; int dtype; } sysk_ents[] = {
         { "ostype", DT_REG }, { "osrelease", DT_REG }, { "hostname", DT_REG },
         { "pid_max", DT_REG }, { "ngroups_max", DT_REG },
+        { "shmmax", DT_REG }, { "shmall", DT_REG }, { "shmmni", DT_REG },
     };
     static const struct { const char *name; int dtype; } pid_ents[] = {
         { "stat", DT_REG }, { "status", DT_REG }, { "cmdline", DT_REG },
@@ -8893,6 +9431,17 @@ proc_getdents(struct lfd *f, uint8_t *out, unsigned long used,
         }
         f->of->dsynth = cur;
         return (long)used;
+    }
+
+    if (strcmp(dpath, "proc/sysvipc") == 0) {
+        if (idx > 0)
+            return (long)used;
+        unsigned long u = dirent_emit(out, used, count, PROC_INO_BASE + 0x2100ULL,
+                                      1, DT_REG, "shm");
+        if (u == 0)
+            return used ? (long)used : -LERR_INVAL;
+        f->of->dsynth = 1;
+        return (long)u;
     }
 
     if (strcmp(dpath, "proc/sys") == 0 || strcmp(dpath, "proc/sys/kernel") == 0) {
@@ -9410,6 +9959,10 @@ do_fork(void)
         return -LERR_NOMEM;
     struct lshared *csh = child->sh;
     csh->vmspace = vmspace_clone(parent->sh->vmspace);
+    if (csh->vmspace && shm_fork(parent->sh->vmspace, csh->vmspace) != 0) {
+        vmspace_destroy(csh->vmspace);
+        csh->vmspace = 0;
+    }
     if (!csh->vmspace) {
         kfree(child->kstack);
         child->used = 0;
@@ -9455,8 +10008,7 @@ do_fork(void)
     if (tid < 0) {
         sh_free_meta(csh);
         release_fds(csh);
-        shmap_drop_as(csh->vmspace);
-        vmspace_destroy(csh->vmspace);
+        space_free(csh->vmspace);
         kfree(child->kstack);
         child->used = 0;
         csh->used = 0;
@@ -9705,10 +10257,8 @@ do_wait4(long pid, uint64_t ustatus, int options)
                 /* Destroy the child's own space, never a borrowed one (a
                  * posix_spawn child that died before exec still points at the
                  * parent's space). */
-                if (c->vmspace && !c->vm_borrowed) {
-                    shmap_drop_as(c->vmspace);
-                    vmspace_destroy(c->vmspace);
-                }
+                if (c->vmspace && !c->vm_borrowed)
+                    space_free(c->vmspace);
                 sh_free_meta(c);
                 c->used = 0;
                 return bad ? -LERR_FAULT : rpid;    /* reaped either way */
@@ -9763,10 +10313,8 @@ do_waitid(int idtype, long id, uint64_t uinfo, int options)
                 int bad = uinfo && copy_to_user(uinfo, si, sizeof si) < 0;
                 if (!(options & LINUX_WNOWAIT)) {
                     task_reap(c->main_task);
-                    if (c->vmspace && !c->vm_borrowed) {
-                        shmap_drop_as(c->vmspace);
-                        vmspace_destroy(c->vmspace);
-                    }
+                    if (c->vmspace && !c->vm_borrowed)
+                        space_free(c->vmspace);
                     sh_free_meta(c);
                     c->used = 0;
                 }
@@ -9839,6 +10387,8 @@ do_exit(long code, int group)
             sh->exit_status = code;
         }
         release_fds(sh);
+        if (!sh->vm_borrowed)
+            shm_detach_all(sh->vmspace);    /* now, not when the parent reaps */
         if (boot_debug()) {
             con_puts("[bin] pid ");
             put_dec(sh->pid);
@@ -10647,6 +11197,14 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
                        a5, tf_arg6(&lproc_cur->tf));
     case SYS_munmap:
         return do_munmap((uint64_t)a1, (uint64_t)a2);
+    case SYS_shmget:
+        return do_shmget(a1, (uint64_t)a2, a3);
+    case SYS_shmat:
+        return do_shmat(a1, (uint64_t)a2, a3);
+    case SYS_shmdt:
+        return do_shmdt((uint64_t)a1);
+    case SYS_shmctl:
+        return do_shmctl(a1, (int)a2, (uint64_t)a3);
     case SYS_msync:
         return do_msync((uint64_t)a1, (uint64_t)a2, (int)a3);
     case SYS_memfd_create: {
@@ -12367,10 +12925,8 @@ do_execve(const char *path, uint64_t uargv, uint64_t uenvp)
         lproc_cur->sh->vforking = 0;
         task_wake(lproc_cur->sh->vfork_waiter);
     }
-    if (!borrowed) {
-        shmap_drop_as(old);
-        vmspace_destroy(old);           /* release the replaced image's frames */
-    }
+    if (!borrowed)
+        space_free(old);                /* release the replaced image's frames */
     if (!rsp) {                         /* too late to return an error */
         lproc_cur->sh->exit_sig = SIGKILL;
         do_exit(0, 1);

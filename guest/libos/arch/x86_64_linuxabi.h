@@ -54,6 +54,10 @@
 #define SYS_mincore         27
 #define SYS_madvise         28
 #define SYS_msync           26
+#define SYS_shmget          29
+#define SYS_shmat           30
+#define SYS_shmctl          31
+#define SYS_shmdt           67
 #define SYS_memfd_create    319
 #define SYS_dup             32
 #define SYS_dup2            33

@@ -65,9 +65,9 @@ for u in "" 1000:1000; do
     make -s linux-smoke SMOKE_USER="$u" || fail=1
 done
 
-echo "== security tests on Linux"
+echo "== the same tests on Linux"
 if docker info >/dev/null 2>&1; then
-    for p in linuxsecmatrix linuxuptr linuxmprotect; do
+    for p in linuxsecmatrix linuxuptr linuxmprotect linuxsysvshm; do
         docker run --rm -i "$IMAGE" sh -c 'cat > /m && chmod 755 /m && uname -sr && /m' \
             < build/$p || fail=1
     done
