@@ -409,9 +409,16 @@ linux-example: $(TARGET) libos.elf $(LINUX_EXAMPLE_BINS)
 ##   make linux-go
 GO ?= go
 GO_GOARCH := $(if $(filter aarch64,$(GUEST_ARCH)),arm64,amd64)
+## Go links arm64 binaries at a 0x10000 text base, below the guest user-window
+## floor (VM_USER_LO 0x400000), so -T lifts the image above it; -R=0x1000 keeps
+## 4 KiB segment rounding so the first LOAD keeps a zero file offset (the default
+## 64 KiB rounding puts the headers at a negative file offset the loader cannot
+## read). The 4 KiB rounding assumes a 4 KiB-granule guest. x86 links high enough
+## on its own.
+GO_LDFLAGS := $(if $(filter aarch64,$(GUEST_ARCH)),-ldflags='-T=0x410000 -R=0x1000',)
 linux-go: $(TARGET) libos.elf
 	@command -v $(GO) >/dev/null 2>&1 || { echo "linux-go: no '$(GO)' toolchain; skipping"; exit 0; }; \
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_GOARCH) $(GO) build -o build/gohello example/gohello.go \
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_GOARCH) $(GO) build $(GO_LDFLAGS) -o build/gohello example/gohello.go \
 	    || { echo "linux-go: go build failed"; exit 1; }; \
 	$(MAKE) bundle BUNDLE_ARCHS=$(GUEST_ARCH) EXTRA_BUNDLE_FILES="build/gohello" \
 	    || { echo "linux-go: bundle failed"; exit 1; }; \
@@ -520,6 +527,14 @@ linux-run: $(TARGET) libos.elf | build
 ## programs. See tools/qemu-nested.sh.
 linux-nested:
 	./tools/qemu-nested.sh
+
+## Same idea for aarch64: boot an aarch64 Debian guest under QEMU with EL2
+## (virtualization=on) and run jotun's KVM backend inside it, since there is no
+## native arm64 host. Very slow (twice emulated). Needs an arm64 binfmt handler
+## and network; it checks and reports if those are missing. NESTED_GO=1 also
+## runs the Go test. See tools/qemu-nested-arm64.sh.
+linux-nested-arm64:
+	./tools/qemu-nested-arm64.sh
 
 ## Run the high-memory test, which needs a guest larger than 4 GiB and so is
 ## not in the default smoke suite. Boots linuxhighmem in a 6 GiB guest.
@@ -630,4 +645,4 @@ clean:
 	rm -f $(TARGET) libos.elf castool jbundle joci
 	rm -rf $(BUNDLE_DEPOT) image-depot bundle-staging build
 
-.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-go linux-smoke linux-tmp-mount linux-cmdline linux-run linux-nested linux-highmem linux-kernel-demo
+.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-go linux-smoke linux-tmp-mount linux-cmdline linux-run linux-nested linux-nested-arm64 linux-highmem linux-kernel-demo

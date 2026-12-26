@@ -133,7 +133,10 @@ Milestones, smallest first, each with its own acceptance test:
       skips cleanly when `go` is absent). The Go runtime presents as
       `GOMAXPROCS=1` (the guest shows one CPU to the process). Still to do: an
       aarch64 run, now only possible under QEMU TCG (no native arm64 hardware;
-      see the hardware note in the ASID section).
+      see the hardware note in the ASID section). The runner for that is
+      `make linux-nested-arm64` (`tools/qemu-nested-arm64.sh`, `NESTED_GO=1` for
+      the Go test); it needs a networked host with an arm64 binfmt handler and is
+      unrun in the current environment (network blocked, no binfmt).
 - [~] M16.6: the network poller. Nonblocking sockets and `epoll` are done
       (example/linuxepoll.c), AF_UNIX stream sockets are done
       (example/linuxusock.c), and the Plan 9 net service (M14) does name
