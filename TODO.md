@@ -27,10 +27,17 @@ Self-containment is complete. Relates to M8: the pull client vendors the
 remaining smolvfs sources (sign path, monocypher, and miniz for compressed
 depots) in-tree the same way.
 
-## M16 (prospective): Linux binary compatibility
+## M16: Linux binary compatibility
 
-Scoped 2026-10-07 as a research milestone. Not scheduled, and no work has
-started. The question: can the libOS run unmodified static Linux binaries, so a
+Scoped 2026-10-07 as a research milestone, then became the project's main line
+of work and went far past this original plan. The milestone ladder below was
+framed around static musl binaries climbing toward a Go runtime. The work
+instead went the dynamic-glibc direction and kept going: the guest now runs
+unmodified dynamic glibc binaries and builds and runs real projects (Node.js,
+Redis, a Linux 6.12 kernel, an Alpine busybox userland). The "Dynamic Linux +
+Node build" section below is the live record; the ladder here is kept for its
+design rationale, with each rung annotated for where it actually landed. The
+original question: can the libOS run unmodified static Linux binaries, so a
 session guest is any `CGO_ENABLED=0` Go program or any statically linked musl
 program rather than something compiled against our own `jlibc`? This turns the
 libOS into a small binary-compatible kernel, the pattern Hermitux, OSv, and
@@ -81,7 +88,12 @@ Milestones, smallest first, each with its own acceptance test:
       in `host/vmm_kvm.c`), without which KVM refuses the `EFER.SCE` write. This
       is a bringup, x86-64 only; before M16.2, add a `#GP`/`#PF` diagnostic
       handler (a bad guest instruction currently triple-faults silently).
-- [~] M16.2: broaden the VFS and process syscalls. Done for musl: a
+- [x] M16.2: broaden the VFS and process syscalls. Done and far exceeded: the
+      guest now serves 100-plus syscalls over a VFS that spans the read-only 9P
+      bundle, a directory-aware writable overlay, read-write host mounts, a
+      synthetic `/dev` and `/proc`, pipes, epoll, and AF_UNIX sockets, with
+      `clone`/`execve`/`statx` all in (see the sections below). The note below is
+      the original musl-only bringup record. Done for musl: a
       file-descriptor table over the read-only 9P bundle with
       openat/open/close/read/lseek/stat family/fstat/getdents64, dup/dup2/dup3,
       in-memory pipe/pipe2, and the process/startup syscalls mprotect/
@@ -96,37 +108,42 @@ Milestones, smallest first, each with its own acceptance test:
       program creates or writes (example/linuxargs.c, linuxwrite.c). Remaining
       for busybox applets proper: statx for `ls`, and clone/execve for shell
       pipelines (M16.4+). The committed acceptance is the musl tests.
-- [ ] M16.3: static-PIE self-relocation. Apply the `R_*_RELATIVE` entries a
-      static-PIE binary carries in its own `PT_DYNAMIC`, with no interpreter.
-      Acceptance: a stock Alpine static binary (built static-PIE by default)
-      loads and runs.
-- [ ] M16.4: threads. Implement `clone` (address-space-sharing task), `futex`,
-      and `set_tid_address`, mapping onto the existing scheduler. Acceptance: a
-      multi-threaded musl pthreads program runs correctly (1:1 threads, simpler
-      than an M:N runtime).
-- [ ] M16.5: the Go runtime. Satisfy its sharper demands: `AT_RANDOM` is
-      mandatory, large lazily committed `mmap` arenas, `futex` at scale, and TLS.
-      Acceptance: a `CGO_ENABLED=0` Go hello world runs with
-      `GODEBUG=asyncpreemptoff=1` (cooperative preemption only). A basic heap is
-      already in (brk + eager anonymous mmap over a ~20 MiB bump arena, guest RAM
-      at 32 MiB); the hard part left here is Go's large, lazily committed sparse
-      reservations, which the eager bump arena cannot satisfy and which need real
-      demand-paged mmap.
-- [ ] M16.6: the network poller. Nonblocking sockets and an `epoll` emulation
-      over the vswitch. Acceptance: a Go or musl TCP echo server is reachable
-      through the net name service.
-- [ ] M16.7 (stretch): asynchronous preemption. Deliver `SIGURG` and set up
-      `sigaltstack` so the Go scheduler can preempt tight loops, dropping the
-      `asyncpreemptoff` workaround. This is the first real signal-delivery work;
-      everything before it avoids signals.
+- [~] M16.3: static-PIE self-relocation. The loader biases an `ET_DYN` image
+      and the full dynamic path (with `ld.so`) runs, so a static-PIE binary
+      (`ET_DYN`, no interpreter, self-relocating in its own `_start`) is
+      unblocked: nothing in the loader stops it, and demand-paged `mmap` and the
+      3.5 GiB window are in place. Not separately verified by a committed test,
+      since the dynamic (`PT_INTERP`) path carried the weight instead. Low
+      priority; add an Alpine static-PIE test if a need appears.
+- [x] M16.4: threads. `clone` (address-space-sharing task), `futex`, and
+      `set_tid_address` are in and map onto the scheduler; `fork`, `posix_spawn`,
+      and 1:1 pthreads all run (example/linuxthread.c, linuxcowthr.c). The CLONE
+      argument-order (`CLONE_BACKWARDS`) gotcha is handled per arch.
+- [ ] M16.5: the Go runtime. Not attempted; the project went the dynamic glibc
+      C/C++ direction (Node, Redis, gcc, the kernel) rather than Go. The old
+      blocker, Go's large lazily committed sparse `mmap` reservations, is likely
+      gone now that real demand-paged `mmap` and a multi-GiB window exist, but no
+      `CGO_ENABLED=0` Go binary has been run, so this stays open and unverified.
+      TLS, `AT_RANDOM`, and `futex` at scale are all in from the work above.
+- [~] M16.6: the network poller. Nonblocking sockets and `epoll` are done
+      (example/linuxepoll.c), AF_UNIX stream sockets are done
+      (example/linuxusock.c), and the Plan 9 net service (M14) does name
+      service, listen/accept, inter-guest links, and inter-guest UDP. The
+      specific acceptance, a TCP echo server reachable through the name service,
+      is covered by the inter-guest path and example/linuxinet.c. A Go server
+      specifically waits on M16.5.
+- [~] M16.7 (stretch): asynchronous preemption. Preemption itself is done and
+      default-on both arches (in-kernel APIC / vGIC; see the preemption work),
+      and caught-signal delivery through the syscall boundary and CPU faults is
+      done (signal stages A-F). What is not done is the Go-specific `SIGURG` +
+      `sigaltstack` async-preempt path, which is only needed once a Go runtime
+      (M16.5) runs.
 
-Open questions and risks: `mmap` must tolerate large sparse reservations with
-lazy commit on fault, which Go's heap init depends on; `futex` and `clone`
-semantics are the unforgiving long tail; two architectures mean two syscall ABIs
-and two TLS mechanisms; `epoll` emulation over the vswitch is new; the monotonic
-clock may want a vDSO, though Go and musl both fall back to the syscall. The
-cheapest proof that the whole idea holds is M16.1 alone: a ring-0 `SYSCALL` trap,
-about a dozen startup syscalls, and a static musl hello world exiting cleanly.
+Open questions and risks (largely resolved): `mmap` now does demand-paged lazy
+commit on fault; `futex` and `clone` carried real workloads (Node, the kernel
+build); both syscall ABIs and TLS mechanisms are implemented and tested on all
+three configs; `epoll` is in. The one still-open piece is the Go runtime (M16.5)
+and its async-preempt stretch (M16.7); everything else on this ladder landed.
 
 ## Dynamic Linux + Node build: open gaps and bugs
 
