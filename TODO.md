@@ -131,13 +131,21 @@ Milestones, smallest first, each with its own acceptance test:
       `example/gohello.go` via `make linux-go`, kept out of `linux-smoke` so the
       common path needs no `go` toolchain (it cross-builds for the guest arch and
       skips cleanly when `go` is absent). The Go runtime presents as
-      `GOMAXPROCS=1` (the guest shows one CPU to the process). Still to do: an
-      aarch64 run, now only possible under QEMU TCG (no native arm64 hardware;
-      see the hardware note in the ASID section). The runner for that is
-      `make linux-nested-arm64` (`tools/qemu-nested-arm64.sh`, `NESTED_GO=1` for
-      the Go test); it needs a networked host with an arm64 binfmt handler, both
-      of which this environment has once the binfmt is registered, so the aarch64
-      run is being validated under QEMU TCG.
+      `GOMAXPROCS=1` (the guest shows one CPU to the process). Verified on
+      aarch64 too, 2026-12-26, under QEMU TCG (no native arm64 hardware; see the
+      hardware note in the ASID section): `make linux-nested-arm64` with
+      `NESTED_GO=1` (`tools/qemu-nested-arm64.sh`) runs the full smoke suite and
+      the Go test in a nested arm64 guest (qemu-system-aarch64 with EL2, Linux
+      KVM, jotun-KVM inside), reporting SMOKE 61/0 and GO ok. The runner needs a
+      networked host with an arm64 binfmt handler, both of which this environment
+      has once the binfmt is registered. Bringing it up surfaced two fixes: Go
+      links arm64 binaries at a 0x10000 text base below the user-window floor, so
+      the runner and `linux-go` pass `-ldflags='-T=0x410000 -R=0x1000'` to lift
+      the image and keep a readable file layout (`-buildmode=pie` is a dynamic
+      PIE needing ld-linux, not usable here); and the aarch64 smoke exposed a
+      thread-tid-collision bug that crashed `linuxthread` under nested scheduling
+      (first thread took tid 1 like its main thread, tripping musl's `__tl_lock`
+      recursion check), now fixed by drawing tids from the pid counter.
 - [~] M16.6: the network poller. Nonblocking sockets and `epoll` are done
       (example/linuxepoll.c), AF_UNIX stream sockets are done
       (example/linuxusock.c), and the Plan 9 net service (M14) does name
