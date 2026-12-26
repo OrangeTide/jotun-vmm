@@ -135,8 +135,9 @@ Milestones, smallest first, each with its own acceptance test:
       aarch64 run, now only possible under QEMU TCG (no native arm64 hardware;
       see the hardware note in the ASID section). The runner for that is
       `make linux-nested-arm64` (`tools/qemu-nested-arm64.sh`, `NESTED_GO=1` for
-      the Go test); it needs a networked host with an arm64 binfmt handler and is
-      unrun in the current environment (network blocked, no binfmt).
+      the Go test); it needs a networked host with an arm64 binfmt handler, both
+      of which this environment has once the binfmt is registered, so the aarch64
+      run is being validated under QEMU TCG.
 - [~] M16.6: the network poller. Nonblocking sockets and `epoll` are done
       (example/linuxepoll.c), AF_UNIX stream sockets are done
       (example/linuxusock.c), and the Plan 9 net service (M14) does name
@@ -503,9 +504,9 @@ Shared-code and build touch points:
 
 Acceptance, smallest first (each under QEMU, since there is no hardware): a
 riscv64 static hello reaches `exit_group(0)`; then linux-smoke; then the dynamic
-path. There is no way to runtime-test any of this in the current environment
-(network is blocked, so a riscv64 rootfs and kernel cannot be fetched), so this
-stays a scope until a networked or riscv64-capable environment is available.
+path. A riscv64 rootfs and kernel can be fetched and run under
+qemu-system-riscv64 (the same nested-QEMU approach as `linux-nested-arm64`); the
+only thing missing is the backend itself, which is not started.
 
 ## Investigations (unscheduled, feasibility unknown)
 
