@@ -178,9 +178,11 @@ Open gaps and bugs, Stage C and general correctness:
       read/write computed by kind, caught before the overlay so a redirect
       `>/dev/null` reaches the device instead of creating an overlay file.
       `stat` reports `S_IFCHR`; `/dev` lists its nodes and shows up in a root
-      listing. Proof: example/linuxdev.c. Still missing: `/dev/fd/N` and
-      `/dev/stdin`-as-symlink semantics (the std* nodes route to the console,
-      not to the process's actual fd 0/1/2), `ptmx`/`pts`, and a real `rdev`.
+      listing. `/dev/fd/N` and the `stdin`/`stdout`/`stderr` aliases now resolve
+      to `/proc/self/fd`, so opening one reopens the process's real fd 0/1/2
+      (a redirect, a pipe end, a file) rather than a dead synthetic node; `/dev`
+      lists them as symlinks and `lstat` reports `S_IFLNK`. Proof:
+      example/linuxdev.c. Still missing: `ptmx`/`pts` and a real `rdev`.
 - [x] Overlay large-file cap raised to 128 MiB (was 4 MiB), with the table at
       8192 entries (was 1024). Build outputs land on a writable host mount, not
       the overlay, so the cap now bounds only scratch and generated sources. See

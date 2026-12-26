@@ -2462,7 +2462,7 @@ resolve_path(const char *path, char *out, size_t n)
 
 enum {
     DEV_NULL = 1, DEV_ZERO, DEV_FULL, DEV_RANDOM, DEV_URANDOM,
-    DEV_TTY, DEV_CONSOLE, DEV_STDIN, DEV_STDOUT, DEV_STDERR,
+    DEV_TTY, DEV_CONSOLE,
 };
 
 /* Synthetic inode numbers for /dev, in a range clear of the ramfs (0x10000),
@@ -2480,8 +2480,7 @@ static const struct devnode {
     { "null",    DEV_NULL },    { "zero",    DEV_ZERO },
     { "full",    DEV_FULL },    { "random",  DEV_RANDOM },
     { "urandom", DEV_URANDOM }, { "tty",     DEV_TTY },
-    { "console", DEV_CONSOLE }, { "stdin",   DEV_STDIN },
-    { "stdout",  DEV_STDOUT },  { "stderr",  DEV_STDERR },
+    { "console", DEV_CONSOLE },
 };
 #define NDEV ((int)(sizeof devtab / sizeof devtab[0]))
 
@@ -2538,7 +2537,7 @@ dev_read(int kind, void *buf, unsigned long count)
     case DEV_URANDOM:
         random_bytes(buf, count);
         return (long)count;
-    default:                    /* null, tty, console, std*, and anything else */
+    default:                    /* null, tty, console, and anything else */
         return 0;               /* EOF */
     }
 }
@@ -2553,12 +2552,10 @@ dev_write(int kind, const char *buf, unsigned long len)
         return -LERR_NOSPC;
     case DEV_TTY:
     case DEV_CONSOLE:
-    case DEV_STDOUT:
-    case DEV_STDERR:
         for (unsigned long i = 0; i < len; i++)
             con_putc(buf[i]);
         return (long)len;
-    default:                    /* null, zero, random, urandom, stdin: discard */
+    default:                    /* null, zero, random, urandom: discard */
         return (long)len;
     }
 }
@@ -2809,25 +2806,47 @@ proc_is_key(const char *key)
             (key[4] == '\0' || key[4] == '/'));
 }
 
-/* /dev/fd is the traditional name for /proc/self/fd (shell process
- * substitution and friends open files through it). Rewrite a "dev/fd" or
- * "dev/fd/<n>" key in place to the procfs spelling so every caller (open,
- * stat, readlink) shares the one fd-link implementation. */
+/* The classic /dev aliases for a process's own descriptors. /dev/fd and
+ * /dev/fd/<n> name /proc/self/fd (shell process substitution and friends open
+ * files through it), and /dev/stdin, /dev/stdout, /dev/stderr name fd 0, 1, 2
+ * there. Rewriting them in place to the procfs spelling routes every caller
+ * (open, stat, readlink) through the one fd-link implementation, so opening
+ * /dev/stdin reopens whatever fd 0 is, as the Linux symlinks do, instead of a
+ * dead synthetic node. */
+static int
+devfd_std(const char *key)
+{
+    if (strcmp(key, "dev/stdin") == 0)
+        return 0;
+    if (strcmp(key, "dev/stdout") == 0)
+        return 1;
+    if (strcmp(key, "dev/stderr") == 0)
+        return 2;
+    return -1;
+}
+
 static int
 devfd_is_key(const char *key)
 {
-    return strncmp(key, "dev/fd", 6) == 0 && (key[6] == '\0' || key[6] == '/');
+    return (strncmp(key, "dev/fd", 6) == 0 && (key[6] == '\0' || key[6] == '/'))
+           || devfd_std(key) >= 0;
 }
 
 static void
 devfd_to_proc(char *key, size_t cap)
 {
     char tmp[RAMFS_NAME];
+    int std = devfd_std(key);
 
-    if (!devfd_is_key(key))
+    if (std >= 0) {
+        snprintf(tmp, sizeof tmp, "proc/self/fd/%d", std);
+        strlcpy(key, tmp, cap);
         return;
-    snprintf(tmp, sizeof tmp, "proc/self/fd%s", key + 6);
-    strlcpy(key, tmp, cap);
+    }
+    if (strncmp(key, "dev/fd", 6) == 0 && (key[6] == '\0' || key[6] == '/')) {
+        snprintf(tmp, sizeof tmp, "proc/self/fd%s", key + 6);
+        strlcpy(key, tmp, cap);
+    }
 }
 
 static int
@@ -8116,18 +8135,12 @@ meta_key_at(const char *key, int follow, int *isdir, uint64_t *size,
     if (mtime)
         *mtime = 0;                     /* 0 means: fall back to mtime_of_ino */
     if (proc_is_key(key) || devfd_is_key(key)) {
-        /* /dev/fd is /proc/self/fd; rewrite it while copying into pkey. No
-         * extra buffer here: this runs on the 8 KiB init task stack while
-         * the init program is being loaded. */
+        /* The /dev/fd and /dev/std* aliases are /proc/self/fd; rewrite into
+         * pkey. No extra buffer here: this runs on the 8 KiB init task stack
+         * while the init program is being loaded. */
         char pkey[RAMFS_NAME];
-        if (devfd_is_key(key)) {
-            size_t pl;
-            strlcpy(pkey, "proc/self/fd", sizeof pkey);
-            pl = strlen(pkey);
-            strlcpy(pkey + pl, key + 6, sizeof pkey - pl);
-        } else {
-            strlcpy(pkey, key, sizeof pkey);
-        }
+        strlcpy(pkey, key, sizeof pkey);
+        devfd_to_proc(pkey, sizeof pkey);
         int prc = proc_resolve_links(pkey, sizeof pkey, follow);
         if (prc < 0)
             return prc;
@@ -9609,13 +9622,20 @@ getdents_fill(struct lfd *f, uint8_t *out, unsigned long count)
         }
         if (f->of->dsynth < NDEV)
             f->of->dsynth = NDEV;
-        if (f->of->dsynth == NDEV) {
-            unsigned long u = dirent_emit(out, used, count, DEV_INO_BASE,
-                                          (int64_t)(NDEV + 1), DT_LNK, "fd");
+        /* The fd aliases are symlinks into /proc/self/fd, not device nodes. */
+        static const char *const devlinks[] = {
+            "fd", "stdin", "stdout", "stderr",
+        };
+        int nlink = (int)(sizeof devlinks / sizeof devlinks[0]);
+        for (int li = f->of->dsynth - NDEV; li >= 0 && li < nlink; li++) {
+            unsigned long u = dirent_emit(out, used, count,
+                                          DEV_INO_BASE + 0x100 + (uint64_t)li,
+                                          (int64_t)(NDEV + li + 1), DT_LNK,
+                                          devlinks[li]);
             if (u == 0)
                 return used ? (long)used : -LERR_INVAL;
             used = u;
-            f->of->dsynth = NDEV + 1;
+            f->of->dsynth = NDEV + li + 1;
         }
     } else if (f->of->dpath[0] == 0 && f->of->dsynth < 2) {
         if (f->of->dsynth == 0) {

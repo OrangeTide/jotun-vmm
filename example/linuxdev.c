@@ -1,10 +1,12 @@
 /* linuxdev.c : a static Linux test for the guest's synthetic /dev.
  *
  * Exercises the character devices the libOS emulates in-guest (no host round
- * trip): null, zero, full, random, urandom, tty/console, and the std* nodes.
- * Also checks that stat reports a character device and that /dev lists its
- * nodes. Run with `make linux-example EXAMPLE_PROG=linuxdev`. An ordinary Linux
- * binary. */
+ * trip): null, zero, full, random, urandom, tty/console. Also checks that the
+ * /dev/stdin, /dev/stdout, /dev/stderr aliases are symlinks into
+ * /proc/self/fd, so opening one reopens the process's real fd 0/1/2 rather than
+ * a dead synthetic node, that stat reports a character device, and that /dev
+ * lists its nodes. Run with `make linux-example EXAMPLE_PROG=linuxdev`. An
+ * ordinary Linux binary. */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -87,10 +89,58 @@ main(void)
     check(stat("/dev/null", &st) == 0 && S_ISCHR(st.st_mode), "stat /dev/null is CHR");
     check(stat("/dev", &st) == 0 && S_ISDIR(st.st_mode), "stat /dev is a directory");
 
+    /* /dev/stdin reopens the process's real fd 0: redirect fd 0 at a file,
+     * then read it back through /dev/stdin. */
+    {
+        int tf = open("/tmp/devin.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        check(tf >= 0 && write(tf, "STDIN-DATA", 10) == 10, "seed /tmp/devin.txt");
+        int old0 = dup(0);
+        dup2(tf, 0);
+        close(tf);
+        int sfd = open("/dev/stdin", O_RDONLY);
+        memset(buf, 0, sizeof buf);
+        long rn = sfd >= 0 ? read(sfd, buf, sizeof buf) : -1;
+        if (sfd >= 0)
+            close(sfd);
+        dup2(old0, 0);
+        close(old0);
+        check(rn == 10 && memcmp(buf, "STDIN-DATA", 10) == 0,
+              "/dev/stdin reopens the real fd 0");
+    }
+
+    /* /dev/stdout reaches the process's real fd 1: redirect fd 1 at a file,
+     * write through /dev/stdout, then read the file back. The checks run after
+     * fd 1 is restored so the result lines still reach the console. */
+    {
+        int tf = open("/tmp/devout.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        int ok_open = tf >= 0;
+        int old1 = dup(1);
+        dup2(tf, 1);
+        int sfd = open("/dev/stdout", O_WRONLY);
+        int ok_write = sfd >= 0 && write(sfd, "OUT", 3) == 3;
+        if (sfd >= 0)
+            close(sfd);
+        dup2(old1, 1);
+        close(old1);
+        lseek(tf, 0, SEEK_SET);
+        memset(buf, 0, sizeof buf);
+        long rn = tf >= 0 ? read(tf, buf, sizeof buf) : -1;
+        if (tf >= 0)
+            close(tf);
+        check(ok_open, "seed /tmp/devout.txt");
+        check(ok_write && rn == 3 && memcmp(buf, "OUT", 3) == 0,
+              "/dev/stdout reaches the real fd 1");
+    }
+
+    /* The fd aliases report as symlinks, not character devices. */
+    check(lstat("/dev/stdin", &st) == 0 && S_ISLNK(st.st_mode),
+          "lstat /dev/stdin is a symlink");
+
     /* /dev lists its nodes. */
     DIR *d = opendir("/dev");
     check(d != NULL, "opendir /dev");
     int saw_null = 0, saw_zero = 0, saw_random = 0;
+    int saw_stdin = 0, saw_stdout = 0, saw_stderr = 0, saw_fd = 0;
     if (d) {
         struct dirent *de;
         while ((de = readdir(d))) {
@@ -100,10 +150,20 @@ main(void)
                 saw_zero = 1;
             else if (strcmp(de->d_name, "random") == 0)
                 saw_random = 1;
+            else if (strcmp(de->d_name, "stdin") == 0)
+                saw_stdin = 1;
+            else if (strcmp(de->d_name, "stdout") == 0)
+                saw_stdout = 1;
+            else if (strcmp(de->d_name, "stderr") == 0)
+                saw_stderr = 1;
+            else if (strcmp(de->d_name, "fd") == 0)
+                saw_fd = 1;
         }
         closedir(d);
     }
     check(saw_null && saw_zero && saw_random, "readdir /dev sees the nodes");
+    check(saw_fd && saw_stdin && saw_stdout && saw_stderr,
+          "readdir /dev sees the fd aliases");
 
     /* /dev/stdout reaches the console. */
     fd = open("/dev/stdout", O_WRONLY);
