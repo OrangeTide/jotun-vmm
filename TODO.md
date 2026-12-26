@@ -119,12 +119,18 @@ Milestones, smallest first, each with its own acceptance test:
       `set_tid_address` are in and map onto the scheduler; `fork`, `posix_spawn`,
       and 1:1 pthreads all run (example/linuxthread.c, linuxcowthr.c). The CLONE
       argument-order (`CLONE_BACKWARDS`) gotcha is handled per arch.
-- [ ] M16.5: the Go runtime. Not attempted; the project went the dynamic glibc
-      C/C++ direction (Node, Redis, gcc, the kernel) rather than Go. The old
-      blocker, Go's large lazily committed sparse `mmap` reservations, is likely
-      gone now that real demand-paged `mmap` and a multi-GiB window exist, but no
-      `CGO_ENABLED=0` Go binary has been run, so this stays open and unverified.
-      TLS, `AT_RANDOM`, and `futex` at scale are all in from the work above.
+- [x] M16.5: the Go runtime. Verified 2026-12-25 on x86-64: a
+      `CGO_ENABLED=0 go build` hello world runs in-guest and prints cleanly
+      (exit 0), and a non-trivial program (8 goroutines, 16k heap allocations,
+      channels, an explicit `runtime.GC()`) runs correctly too. It ran even with
+      the preemption timer on (`JOTUN_HZ=100`), better than the original
+      `GODEBUG=asyncpreemptoff=1` acceptance. The old blocker, Go's large lazily
+      committed sparse `mmap` reservations, is gone now that real demand-paged
+      `mmap` and a multi-GiB window exist; TLS, `AT_RANDOM`, and `futex` at scale
+      came from the dynamic-binary work. Still to do: a committed, reproducible
+      test target (building a Go binary adds a `go` toolchain dependency, so the
+      harness wiring needs a decision), and a check on aarch64. The Go runtime
+      presents as `GOMAXPROCS=1` (the guest shows one CPU to the process).
 - [~] M16.6: the network poller. Nonblocking sockets and `epoll` are done
       (example/linuxepoll.c), AF_UNIX stream sockets are done
       (example/linuxusock.c), and the Plan 9 net service (M14) does name
