@@ -337,18 +337,24 @@ aliasing the kernel map and every other exhausted space in the TLB, and one
 process read another's memory. This is the likely cause of the long-build cc1
 heap corruption on the Pi 4.
 
-Hardware note (2026-12-25): both native arm64 machines are gone. pumpkin (the
-Cortex-A72 / 4 KiB-granule KVM box, the only machine that could run the ASID
-boot probe and reproduce this bug) was taken out of service, and the Apple/HVF
-Mac is unavailable too. aarch64 can now only be run under QEMU (TCG emulation,
-jotun nested under KVM-in-TCG), which is slow and, because TCG models the MMU in
-software and flushes conservatively, is unlikely to reproduce a hardware TLB
-corner case like ASID aliasing: treat QEMU as functional coverage (does the
-guest boot and run), not as validation of the ASID fix. Consequence: the
-exhaustion guard below is the standing fix (it prevents the corruption on any
-width), and the widening and rolling-generations items stay deferred until a
-4 KiB-granule arm64 KVM machine is available again to exhibit the bug and
-confirm a fix.
+Hardware note (2026-12-25, updated 2026-12-26): both native arm64 machines are
+gone. pumpkin (the Cortex-A72 / 4 KiB-granule KVM box, the only machine that
+could reproduce this bug) was taken out of service, and the Apple/HVF Mac is
+unavailable too. aarch64 can now only be run under QEMU (TCG emulation, jotun
+nested under KVM-in-TCG). QEMU does run the ASID boot probe, and under `-cpu max`
+it reports `asid: 16-bit (65535 usable)`. That is the decisive reason QEMU cannot
+reproduce the exhaustion bug: with 65535 usable ASIDs and `LINUX_NPROC` 256 the
+pool is never exhausted, so `asid_alloc` never falls back to 0 and the aliasing
+precondition cannot arise. (Even forced to 8 bits, TCG models the MMU in software
+and flushes conservatively, so it would still be unlikely to exhibit the hardware
+TLB aliasing.) Treat QEMU as functional coverage (does the guest boot and run),
+not as validation of the exhaustion fix. Two consequences: the exhaustion guard
+below is the standing fix (it prevents the corruption on any width); and because
+QEMU advertises 16-bit, the 16-bit widening path can now be built and
+functionally smoke-tested under QEMU (does a 16-bit guest boot and run
+linux-smoke), even though confirming it cures the 8-bit corruption still needs a
+4 KiB-granule arm64 KVM machine. Rolling generations, whose whole point is the
+8-bit-only part, stay deferred until such hardware returns.
 
 - [x] Refuse a new address space when ASIDs are exhausted, rather than running
       with ASID 0. `vmspace_new` frees the half-built tables and returns 0,
@@ -358,12 +364,13 @@ confirm a fix.
 - [x] Boot probe for the ASID width. `arch_asid_bits()` reads
       `ID_AA64MMFR0_EL1.ASIDBits` and cpu 0 prints `asid: <n>-bit (<m> usable)`
       right after the `kprot:` line. x86-64 uses no ASIDs (every CR3 write
-      flushes) and reports 0, so the line is suppressed there. Reading it on a
-      Cortex-A72 was the planned way to learn its ASID width before building the
-      16-bit path; with pumpkin retired (see the hardware note above) that read
-      is unavailable until replacement 4 KiB-granule hardware appears.
-- [ ] (Blocked on hardware) Widen to 16-bit ASIDs where the CPU supports them
-      (65535 usable), so the
+      flushes) and reports 0, so the line is suppressed there. The probe now
+      reads back under QEMU `-cpu max` as `asid: 16-bit (65535 usable)`. A read
+      on a real Cortex-A72 (expected 8-bit) still needs 4 KiB-granule hardware,
+      which is gone (see the hardware note above).
+- [ ] (Buildable and smoke-testable under QEMU, which reports 16-bit; curing the
+      8-bit corruption still needs hardware) Widen to 16-bit ASIDs where the CPU
+      supports them (65535 usable), so the
       concurrency ceiling leaves `LINUX_NPROC` range. The handle already carries
       the ASID in the TTBR0 ASID position and `g_addr` already excludes bits
       [63:48], so `tbl()`, the handle build, the TLBI operands, and the switch
@@ -383,11 +390,14 @@ confirm a fix.
         `& 0xFFFF`, and the "255 usable"/"bits [55:48]" comments update.
       Fallback: an 8-bit-only CPU keeps today's behavior plus the exhaustion
       guard, so there is no regression. No host change: ASID, TCR, TTBR0, and
-      TLBI are all managed by the guest at EL1. Verification (once 4 KiB-granule
-      hardware exists again) wants linux-smoke on both a Cortex-A72-class KVM
+      TLBI are all managed by the guest at EL1. Verification has two tiers:
+      functional coverage is available now under QEMU `-cpu max` (it reports
+      16-bit, so the widened path takes effect and `make linux-nested-arm64` must
+      stay green); confirming the fix cures the corruption wants, once 4 KiB-
+      granule hardware exists again, linux-smoke on both a Cortex-A72-class KVM
       target and an Apple/HVF target, then a workload with more than 255
       concurrent processes that previously corrupted (or hit `ENOMEM` after the
-      guard) must run clean. If that CPU reports 8-bit, this fix is inert there
+      guard) running clean. If that CPU reports 8-bit, this fix is inert there
       and rolling ASID generations are the alternative, scoped next.
 - [ ] Rolling ASID generations: recycle a small ASID pool across many address
       spaces using a generation counter, flushing the whole TLB when the pool
