@@ -200,10 +200,17 @@ Open gaps and bugs, Stage C and general correctness:
       watched fd; `struct epoll_event` packed on x86-64, aligned on aarch64. The
       Node configure no longer logs an unhandled syscall 291. New linuxepoll test;
       linux-smoke 27/27 on x86 and arm64 KVM. Still useful for the M16.6 poller.
-- [ ] `/usr/bin/which` fails in the guest with "cannot execute: required file
-      not found". Likely a `#!`-interpreter or missing-interp issue on that
-      specific file. Minor (nothing depends on it yet), but it points at an
-      `execve` or shebang-resolution corner worth pinning down.
+- [x] `/usr/bin/which` fails in the guest with "cannot execute: required file
+      not found". Pinned down and not a resolver bug. `which` on Debian is a
+      `#!/bin/sh` script; a shell prints that exact message when `execve` of a
+      script returns `ENOENT` because the interpreter named on the `#!` line is
+      absent. The guest does the right thing: `may_exec` on a missing
+      interpreter returns `ENOENT`, which is what the shell renders. So `which`
+      fails only on an image that carries no `/bin/sh`, which is consistent with
+      the settled policy that the shell comes from the image, not the VMM. A new
+      self-contained test, example/linuxshebang.c, checks all three `#!` paths:
+      a present interpreter runs, a missing one is `ENOENT`, and a `#!` line with
+      no interpreter is `ENOEXEC`.
 - [x] Live-process / task ceiling under `make -j`. `LINUX_NPROC` is now 256
       (was 48) and `TASK_MAX` 320 (was 64), raised together so a parallel make
       no longer hits `fork: Cannot allocate memory` early. The procs/shareds
