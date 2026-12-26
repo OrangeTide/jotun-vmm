@@ -127,10 +127,12 @@ Milestones, smallest first, each with its own acceptance test:
       `GODEBUG=asyncpreemptoff=1` acceptance. The old blocker, Go's large lazily
       committed sparse `mmap` reservations, is gone now that real demand-paged
       `mmap` and a multi-GiB window exist; TLS, `AT_RANDOM`, and `futex` at scale
-      came from the dynamic-binary work. Still to do: a committed, reproducible
-      test target (building a Go binary adds a `go` toolchain dependency, so the
-      harness wiring needs a decision), and a check on aarch64. The Go runtime
-      presents as `GOMAXPROCS=1` (the guest shows one CPU to the process).
+      came from the dynamic-binary work. The reproducible test is
+      `example/gohello.go` via `make linux-go`, kept out of `linux-smoke` so the
+      common path needs no `go` toolchain (it cross-builds for the guest arch and
+      skips cleanly when `go` is absent). The Go runtime presents as
+      `GOMAXPROCS=1` (the guest shows one CPU to the process). Still to do: a run
+      on aarch64 hardware.
 - [~] M16.6: the network poller. Nonblocking sockets and `epoll` are done
       (example/linuxepoll.c), AF_UNIX stream sockets are done
       (example/linuxusock.c), and the Plan 9 net service (M14) does name

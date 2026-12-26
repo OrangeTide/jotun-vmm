@@ -402,6 +402,32 @@ linux-example: $(TARGET) libos.elf $(LINUX_EXAMPLE_BINS)
 	$(EXAMPLE_ENV) JOTUN_BUNDLE=$(BUNDLE_DEPOT) JOTUN_REF=root \
 	    ./$(TARGET) libos.elf bin $(EXAMPLE_PROG)
 
+## Go runtime smoke test (M16.5). Optional and deliberately out of linux-smoke,
+## because it is the one test that needs a `go` toolchain. Builds a
+## CGO_ENABLED=0 Go binary for the guest arch and runs it in-guest, checking for
+## the program's "go: ok" line and a clean exit. Skips cleanly if `go` is absent.
+##   make linux-go
+GO ?= go
+GO_GOARCH := $(if $(filter aarch64,$(GUEST_ARCH)),arm64,amd64)
+linux-go: $(TARGET) libos.elf
+	@command -v $(GO) >/dev/null 2>&1 || { echo "linux-go: no '$(GO)' toolchain; skipping"; exit 0; }; \
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GO_GOARCH) $(GO) build -o build/gohello example/gohello.go \
+	    || { echo "linux-go: go build failed"; exit 1; }; \
+	$(MAKE) bundle BUNDLE_ARCHS=$(GUEST_ARCH) EXTRA_BUNDLE_FILES="build/gohello" \
+	    || { echo "linux-go: bundle failed"; exit 1; }; \
+	mf=build/go.manifest; \
+	printf 'bundle %s\nref root\nsubtree /\ninit bin /gohello\ncmdline debug\n' \
+	    "$(BUNDLE_DEPOT)" > $$mf; \
+	out=`$(EXAMPLE_ENV) $(if $(TIMEOUT),$(TIMEOUT) $(EXAMPLE_SECS)) \
+	    ./$(TARGET) -m $$mf libos.elf 2>&1`; rc=$$?; \
+	rm -f $$mf; \
+	echo "$$out"; \
+	pass=1; \
+	[ $$rc -eq 0 ] || pass=0; \
+	echo "$$out" | grep -q 'go: ok' || pass=0; \
+	echo "$$out" | grep -q '\[bin\] pid 1 exited, status=0' || pass=0; \
+	if [ $$pass -eq 1 ]; then echo "linux-go: ok"; else echo "linux-go: FAILED"; exit 1; fi
+
 ## Kernel-command-line test. A manifest sets "cmdline <string>"; linuxcmdline
 ## reads /proc/cmdline in the guest and prints it. The test passes only when the
 ## printed value matches the string the manifest supplied, which proves the host
@@ -604,4 +630,4 @@ clean:
 	rm -f $(TARGET) libos.elf castool jbundle joci
 	rm -rf $(BUNDLE_DEPOT) image-depot bundle-staging build
 
-.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-smoke linux-tmp-mount linux-cmdline linux-run linux-nested linux-highmem linux-kernel-demo
+.PHONY: all clean install uninstall bundle macsyntax fmt-test linux-progs linux-prebuilts linux-example linux-go linux-smoke linux-tmp-mount linux-cmdline linux-run linux-nested linux-highmem linux-kernel-demo

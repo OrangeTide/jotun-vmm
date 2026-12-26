@@ -1364,6 +1364,27 @@ server cleanly. So a real third-party autotools dependency is built from its own
 `configure` and linked into a real program that then runs and serves, all
 in-guest over host-mounted toolchain and sources.
 
+## The Go runtime
+
+A `CGO_ENABLED=0` Go binary is a static ELF that carries its own runtime: a
+scheduler with its own threads, a garbage-collected heap over large lazily
+committed `mmap` reservations, futex-based synchronisation, and TLS. For a long
+time that sparse-reservation `mmap` was the blocker (the milestone M16.5 note in
+the top-level TODO). With real demand-paged `mmap` and the multi-GiB window in
+place from the builds above, it works: a Go hello world runs in-guest, and so
+does a program that fans work across goroutines, pressures the GC with
+short-lived allocations, passes results over a channel, and checks the total.
+Both exit cleanly, and both run with the preemption timer on (`JOTUN_HZ=100`),
+not only under `GODEBUG=asyncpreemptoff=1`. The runtime sees one CPU, so it runs
+`GOMAXPROCS=1`; goroutines still interleave on that one thread as usual.
+
+The test is `example/gohello.go`, run by `make linux-go`. That target is kept
+out of `make linux-smoke` on purpose: it is the one test that needs a `go`
+toolchain, so the common build and the smoke suite stay free of that dependency.
+The target cross-builds for the guest arch (`GOARCH` from `GUEST_ARCH`) and skips
+cleanly when no `go` is installed. Verified on x86-64; the aarch64 run waits on
+arm64 hardware.
+
 ## Planned work: real privilege separation
 
 Today the guest kernel and the Linux process share ring 0. User code runs with
