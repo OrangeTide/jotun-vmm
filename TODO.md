@@ -316,8 +316,65 @@ heap corruption on the Pi 4.
       granule) and an Apple/HVF target (16 KiB granule): linux-smoke on both,
       then a workload with more than 255 concurrent processes that previously
       corrupted (or hit `ENOMEM` after the guard) must run clean. If the A72
-      reports 8-bit, this fix is inert there and rolling ASID generations (a
-      full TLB flush on rollover) are the alternative.
+      reports 8-bit, this fix is inert there and rolling ASID generations are
+      the alternative, scoped next.
+- [ ] Rolling ASID generations: recycle a small ASID pool across many address
+      spaces using a generation counter, flushing the whole TLB when the pool
+      wraps. This is the model Linux uses in `arch/arm64/mm/context.c`. Unlike
+      16-bit widening it works on any arm64 part, including an 8-bit-only A72,
+      and it removes the hard live-space ceiling the bitmap imposes today (255
+      on an 8-bit CPU). The catch is that an ASID is no longer a stable property
+      of a space, which forces a change to how the handle carries it.
+
+      Today `vmspace_new` bakes the ASID into the handle once (`root |
+      (asid << 48)`), it never changes, and `vmspace_switch` writes that handle
+      straight to TTBR0 with no lock and no flush. Under rolling generations a
+      space's ASID can be reclaimed and reassigned over its life, so it cannot
+      be a fixed field of the handle. The scoped changes, all in
+      arm64_vmspace.c unless noted:
+      - Decouple the handle from the ASID. The value callers store and pass to
+        `vmspace_switch` becomes the bare table root (ASID bits zero); the ASID
+        layer owns assignment. `vmspace_switch` builds the live TTBR0 value as
+        `root | (asid << 48)` from the current assignment, not from the handle.
+      - Per-space context record `ctx = (generation << asid_bits) | asid`, keyed
+        by root PA, in a fixed table sized to `TASK_MAX` and `kmalloc`'d at init
+        (the same kernel-heap pattern that moved big tables off `.bss`).
+        `vmspace_new` inserts an entry stamped stale; `vmspace_destroy` removes
+        it.
+      - A global 64-bit `asid_generation` and the existing usable-ASID bitmap,
+        now reused each generation rather than being a lifetime allocator.
+      - Rewrite the switch as Linux's `check_and_switch_context`, trimmed: on the
+        fast path, if the space's `ctx` generation equals the live generation its
+        ASID is still valid, so write TTBR0 and return with no lock and no flush.
+        On the slow path (stale `ctx`) take the mm lock and assign a free ASID in
+        the current generation; if the pool is full, roll over (bump the
+        generation, clear the bitmap, `tlbi vmalle1is`, invalidate the branch
+        predictor where required), then allocate and record the new `ctx`.
+      - SMP reservation, the bulk of the work and the main correctness risk. The
+        guest is SMP-capable (per-cpu state and a cross-cpu run queue in task.c),
+        so switches run concurrently and a rollover on one cpu must not reclaim an
+        ASID a space is running under on another. This needs Linux's per-cpu
+        active-asid and reserved-asid machinery: each cpu publishes the ASID it is
+        currently on, and a rollover carries those into the new generation as
+        reserved so an in-flight space keeps its tag. Do not assume a single
+        vCPU; a Linux guest can boot SMP (`task_ncpu`).
+      - Keep the targeted `tlbi aside1is` in the free path for prompt reuse
+        within a generation; the rollover flush covers correctness across
+        generations.
+
+      Tradeoffs against 16-bit widening: rolling generations works everywhere and
+      drops the fixed ceiling, at the cost of a full TLB flush on each rollover (a
+      periodic hit under heavy process churn) and the per-cpu reservation
+      complexity. 16-bit widening is far simpler (mask and size edits, no handle
+      change, no reservation) but only helps where the CPU reports 16-bit and
+      keeps a fixed, if large, ceiling. The two compose: rolling generations over
+      a 16-bit pool rolls over very rarely. Order of preference: do 16-bit first
+      if the boot probe shows the A72 supports it; build rolling generations only
+      if the A72 is 8-bit-only, or later to remove the ceiling on every part.
+      Acceptance: linux-smoke on the Pi 4 and an Apple/HVF target; a workload with
+      more than 255 concurrent processes (which previously corrupted or hit
+      `ENOMEM`) runs clean; and the fast-path switch stays lock-free (confirm the
+      common case takes no mm lock).
 
 ## Investigations (unscheduled, feasibility unknown)
 
