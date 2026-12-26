@@ -181,8 +181,10 @@ Open gaps and bugs, Stage C and general correctness:
       listing. `/dev/fd/N` and the `stdin`/`stdout`/`stderr` aliases now resolve
       to `/proc/self/fd`, so opening one reopens the process's real fd 0/1/2
       (a redirect, a pipe end, a file) rather than a dead synthetic node; `/dev`
-      lists them as symlinks and `lstat` reports `S_IFLNK`. Proof:
-      example/linuxdev.c. Still missing: `ptmx`/`pts` and a real `rdev`.
+      lists them as symlinks and `lstat` reports `S_IFLNK`. `stat`/`statx`/`fstat`
+      report each node's real major/minor device number (1:3 for `null` and so
+      on) instead of 0:0. Proof: example/linuxdev.c. Still missing: `ptmx`/`pts`
+      (pseudoterminals) for an interactive job-control shell.
 - [x] Overlay large-file cap raised to 128 MiB (was 4 MiB), with the table at
       8192 entries (was 1024). Build outputs land on a writable host mount, not
       the overlay, so the cap now bounds only scratch and generated sources. See

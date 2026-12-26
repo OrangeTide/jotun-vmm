@@ -4,14 +4,15 @@
  * trip): null, zero, full, random, urandom, tty/console. Also checks that the
  * /dev/stdin, /dev/stdout, /dev/stderr aliases are symlinks into
  * /proc/self/fd, so opening one reopens the process's real fd 0/1/2 rather than
- * a dead synthetic node, that stat reports a character device, and that /dev
- * lists its nodes. Run with `make linux-example EXAMPLE_PROG=linuxdev`. An
- * ordinary Linux binary. */
+ * a dead synthetic node, that stat reports a character device with the real
+ * major/minor device numbers, and that /dev lists its nodes. Run with
+ * `make linux-example EXAMPLE_PROG=linuxdev`. An ordinary Linux binary. */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 static void
@@ -88,6 +89,20 @@ main(void)
     struct stat st;
     check(stat("/dev/null", &st) == 0 && S_ISCHR(st.st_mode), "stat /dev/null is CHR");
     check(stat("/dev", &st) == 0 && S_ISDIR(st.st_mode), "stat /dev is a directory");
+
+    /* stat reports the real device numbers, not 0:0. */
+    check(stat("/dev/null", &st) == 0 && major(st.st_rdev) == 1 && minor(st.st_rdev) == 3,
+          "stat /dev/null rdev is 1:3");
+    check(stat("/dev/zero", &st) == 0 && major(st.st_rdev) == 1 && minor(st.st_rdev) == 5,
+          "stat /dev/zero rdev is 1:5");
+    check(stat("/dev/tty", &st) == 0 && major(st.st_rdev) == 5 && minor(st.st_rdev) == 0,
+          "stat /dev/tty rdev is 5:0");
+    /* fstat on an open device fd reports the same rdev. */
+    fd = open("/dev/zero", O_RDONLY);
+    check(fd >= 0 && fstat(fd, &st) == 0 && major(st.st_rdev) == 1 &&
+          minor(st.st_rdev) == 5, "fstat /dev/zero rdev is 1:5");
+    if (fd >= 0)
+        close(fd);
 
     /* /dev/stdin reopens the process's real fd 0: redirect fd 0 at a file,
      * then read it back through /dev/stdin. */

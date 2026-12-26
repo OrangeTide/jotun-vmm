@@ -2577,6 +2577,24 @@ dev_of_rdev(uint32_t rdev)
     }
 }
 
+/* The canonical Linux device number for a synthetic /dev kind, so stat and
+ * statx report the real major/minor (1,3 for null and so on) rather than 0,0.
+ * The inverse of dev_of_rdev. */
+static uint32_t
+rdev_of_dev(int kind)
+{
+    switch (kind) {
+    case DEV_NULL:    return P9_MKDEV(1, 3);
+    case DEV_ZERO:    return P9_MKDEV(1, 5);
+    case DEV_FULL:    return P9_MKDEV(1, 7);
+    case DEV_RANDOM:  return P9_MKDEV(1, 8);
+    case DEV_URANDOM: return P9_MKDEV(1, 9);
+    case DEV_TTY:     return P9_MKDEV(5, 0);
+    case DEV_CONSOLE: return P9_MKDEV(5, 1);
+    default:          return 0;
+    }
+}
+
 /* Open a special file served over 9P. Devices are implemented here, never by
  * the host. A fifo has no rendezvous behind it and a socket cannot be opened. */
 static long
@@ -8522,8 +8540,13 @@ do_stat_path(const char *path, uint64_t uout, int follow)
         if (sp.mode) {
             out->st_mode = sp.mode;
             out->st_rdev = sp.rdev;
-        } else if (dev_lookup(key))
-            out->st_mode = S_IFCHR | 0666;      /* a /dev character device */
+        } else {
+            int dk = dev_lookup(key);
+            if (dk) {
+                out->st_mode = S_IFCHR | 0666;  /* a /dev character device */
+                out->st_rdev = rdev_of_dev(dk);
+            }
+        }
         rc = copy_to_user(uout, &st, sizeof st);
     }
     return rc;
@@ -9239,7 +9262,7 @@ static long
 do_statx(long dirfd, const char *path, long flags, uint64_t uout)
 {
     struct linux_statx stx, *out = &stx;
-    int isdir = 0, ischar = 0, issock = 0;
+    int isdir = 0, ischar = 0, issock = 0, devk = 0;
     uint64_t size = 0, ino = 1, mtime = 0;
     struct special sp = { 0, 0 };
 
@@ -9253,13 +9276,15 @@ do_statx(long dirfd, const char *path, long flags, uint64_t uout)
                               &ino, &mtime, &sp);
         if (rc != 0)
             return rc;
-        ischar = dev_lookup(key) != 0;
+        devk = dev_lookup(key);
+        ischar = devk != 0;
     } else if (flags & AT_EMPTY_PATH) {
         struct lfd *f = fd_get(dirfd);
         if (!f)
             return -LERR_BADF;
         if (f->kind == FD_DEV) {
             ischar = 1;
+            devk = f->devno;
             ino = f->ino;
         } else if (f->kind == FD_RAM) {
             size = ramfs[f->ridx].len;
@@ -9289,9 +9314,12 @@ do_statx(long dirfd, const char *path, long flags, uint64_t uout)
         out->stx_mode = (uint16_t)sp.mode;
         out->stx_rdev_major = (sp.rdev >> 8) & P9_MAJOR_MAX;
         out->stx_rdev_minor = (sp.rdev & 0xff) | ((sp.rdev >> 12) & 0xfff00);
-    } else if (ischar)
+    } else if (ischar) {
+        uint32_t rd = rdev_of_dev(devk);
         out->stx_mode = S_IFCHR | 0666;
-    else if (issock)
+        out->stx_rdev_major = (rd >> 8) & P9_MAJOR_MAX;
+        out->stx_rdev_minor = (rd & 0xff) | ((rd >> 12) & 0xfff00);
+    } else if (issock)
         out->stx_mode = S_IFSOCK | 0755;
     return copy_to_user(uout, &stx, sizeof stx);
 }
@@ -9311,6 +9339,7 @@ fstat_fill(long fd, struct lfd *f, struct linux_stat *out)
     if (f->kind == FD_DEV) {
         fill_stat(out, 0, 0, f->ino, 0);
         out->st_mode = S_IFCHR | 0666;              /* a /dev character device */
+        out->st_rdev = rdev_of_dev(f->devno);
         return;
     }
     if (f->kind == FD_CON) {
