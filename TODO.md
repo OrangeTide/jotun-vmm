@@ -316,6 +316,16 @@ aliasing the kernel map and every other exhausted space in the TLB, and one
 process read another's memory. This is the likely cause of the long-build cc1
 heap corruption on the Pi 4.
 
+Hardware note (2026-12-25): pumpkin, the Cortex-A72 / 4 KiB-granule KVM box,
+was taken out of service. It was the only machine that could run the ASID
+boot probe, reproduce the exhaustion bug, and accept a widening or
+rolling-generations fix. The remaining arm64 target is Apple/HVF, which has a
+16 KiB granule and (almost certainly) 16-bit ASIDs, so it never exhausts the
+255-ASID pool and cannot exhibit or verify the 8-bit case. Consequence: the
+exhaustion guard below is the standing fix (it prevents the corruption on any
+width), and the widening and rolling-generations items are blocked on hardware,
+deferred until a replacement 4 KiB-granule arm64 KVM machine is available.
+
 - [x] Refuse a new address space when ASIDs are exhausted, rather than running
       with ASID 0. `vmspace_new` frees the half-built tables and returns 0,
       which `fork` and `execve` already report as `ENOMEM` (execve keeps the old
@@ -324,9 +334,12 @@ heap corruption on the Pi 4.
 - [x] Boot probe for the ASID width. `arch_asid_bits()` reads
       `ID_AA64MMFR0_EL1.ASIDBits` and cpu 0 prints `asid: <n>-bit (<m> usable)`
       right after the `kprot:` line. x86-64 uses no ASIDs (every CR3 write
-      flushes) and reports 0, so the line is suppressed there. Read this on
-      pumpkin to learn the Cortex-A72's width before building the 16-bit path.
-- [ ] Widen to 16-bit ASIDs where the CPU supports them (65535 usable), so the
+      flushes) and reports 0, so the line is suppressed there. Reading it on a
+      Cortex-A72 was the planned way to learn its ASID width before building the
+      16-bit path; with pumpkin retired (see the hardware note above) that read
+      is unavailable until replacement 4 KiB-granule hardware appears.
+- [ ] (Blocked on hardware) Widen to 16-bit ASIDs where the CPU supports them
+      (65535 usable), so the
       concurrency ceiling leaves `LINUX_NPROC` range. The handle already carries
       the ASID in the TTBR0 ASID position and `g_addr` already excludes bits
       [63:48], so `tbl()`, the handle build, the TLBI operands, and the switch
@@ -346,12 +359,12 @@ heap corruption on the Pi 4.
         `& 0xFFFF`, and the "255 usable"/"bits [55:48]" comments update.
       Fallback: an 8-bit-only CPU keeps today's behavior plus the exhaustion
       guard, so there is no regression. No host change: ASID, TCR, TTBR0, and
-      TLBI are all managed by the guest at EL1. Verify on the Pi 4 (4 KiB
-      granule) and an Apple/HVF target (16 KiB granule): linux-smoke on both,
-      then a workload with more than 255 concurrent processes that previously
-      corrupted (or hit `ENOMEM` after the guard) must run clean. If the A72
-      reports 8-bit, this fix is inert there and rolling ASID generations are
-      the alternative, scoped next.
+      TLBI are all managed by the guest at EL1. Verification (once 4 KiB-granule
+      hardware exists again) wants linux-smoke on both a Cortex-A72-class KVM
+      target and an Apple/HVF target, then a workload with more than 255
+      concurrent processes that previously corrupted (or hit `ENOMEM` after the
+      guard) must run clean. If that CPU reports 8-bit, this fix is inert there
+      and rolling ASID generations are the alternative, scoped next.
 - [ ] Rolling ASID generations: recycle a small ASID pool across many address
       spaces using a generation counter, flushing the whole TLB when the pool
       wraps. This is the model Linux uses in `arch/arm64/mm/context.c`. Unlike
@@ -403,12 +416,13 @@ heap corruption on the Pi 4.
       change, no reservation) but only helps where the CPU reports 16-bit and
       keeps a fixed, if large, ceiling. The two compose: rolling generations over
       a 16-bit pool rolls over very rarely. Order of preference: do 16-bit first
-      if the boot probe shows the A72 supports it; build rolling generations only
-      if the A72 is 8-bit-only, or later to remove the ceiling on every part.
-      Acceptance: linux-smoke on the Pi 4 and an Apple/HVF target; a workload with
-      more than 255 concurrent processes (which previously corrupted or hit
-      `ENOMEM`) runs clean; and the fast-path switch stays lock-free (confirm the
-      common case takes no mm lock).
+      if the boot probe shows the CPU supports it; build rolling generations only
+      if that CPU is 8-bit-only, or later to remove the ceiling on every part.
+      Both are blocked on hardware (see the hardware note above): acceptance
+      wants linux-smoke on a 4 KiB-granule KVM target and an Apple/HVF target, a
+      workload with more than 255 concurrent processes (which previously
+      corrupted or hit `ENOMEM`) running clean, and the fast-path switch staying
+      lock-free (confirm the common case takes no mm lock).
 
 ## Investigations (unscheduled, feasibility unknown)
 
