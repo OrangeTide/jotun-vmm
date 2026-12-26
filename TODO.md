@@ -131,8 +131,9 @@ Milestones, smallest first, each with its own acceptance test:
       `example/gohello.go` via `make linux-go`, kept out of `linux-smoke` so the
       common path needs no `go` toolchain (it cross-builds for the guest arch and
       skips cleanly when `go` is absent). The Go runtime presents as
-      `GOMAXPROCS=1` (the guest shows one CPU to the process). Still to do: a run
-      on aarch64 hardware.
+      `GOMAXPROCS=1` (the guest shows one CPU to the process). Still to do: an
+      aarch64 run, now only possible under QEMU TCG (no native arm64 hardware;
+      see the hardware note in the ASID section).
 - [~] M16.6: the network poller. Nonblocking sockets and `epoll` are done
       (example/linuxepoll.c), AF_UNIX stream sockets are done
       (example/linuxusock.c), and the Plan 9 net service (M14) does name
@@ -324,15 +325,18 @@ aliasing the kernel map and every other exhausted space in the TLB, and one
 process read another's memory. This is the likely cause of the long-build cc1
 heap corruption on the Pi 4.
 
-Hardware note (2026-12-25): pumpkin, the Cortex-A72 / 4 KiB-granule KVM box,
-was taken out of service. It was the only machine that could run the ASID
-boot probe, reproduce the exhaustion bug, and accept a widening or
-rolling-generations fix. The remaining arm64 target is Apple/HVF, which has a
-16 KiB granule and (almost certainly) 16-bit ASIDs, so it never exhausts the
-255-ASID pool and cannot exhibit or verify the 8-bit case. Consequence: the
+Hardware note (2026-12-25): both native arm64 machines are gone. pumpkin (the
+Cortex-A72 / 4 KiB-granule KVM box, the only machine that could run the ASID
+boot probe and reproduce this bug) was taken out of service, and the Apple/HVF
+Mac is unavailable too. aarch64 can now only be run under QEMU (TCG emulation,
+jotun nested under KVM-in-TCG), which is slow and, because TCG models the MMU in
+software and flushes conservatively, is unlikely to reproduce a hardware TLB
+corner case like ASID aliasing: treat QEMU as functional coverage (does the
+guest boot and run), not as validation of the ASID fix. Consequence: the
 exhaustion guard below is the standing fix (it prevents the corruption on any
-width), and the widening and rolling-generations items are blocked on hardware,
-deferred until a replacement 4 KiB-granule arm64 KVM machine is available.
+width), and the widening and rolling-generations items stay deferred until a
+4 KiB-granule arm64 KVM machine is available again to exhibit the bug and
+confirm a fix.
 
 - [x] Refuse a new address space when ASIDs are exhausted, rather than running
       with ASID 0. `vmspace_new` frees the half-built tables and returns 0,
