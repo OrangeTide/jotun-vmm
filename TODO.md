@@ -262,9 +262,15 @@ large build work. Roughly in dependency order:
       is to lean on a writable host mount for anything big (build output trees,
       and `/tmp` via `mount tmp host:/tmp/<dir> rw`), keeping the overlay for
       scratch and generated sources. Validated 26/26 linux-smoke on all three.
-- [ ] Raise or auto-scale `LINUX_NPROC` (48) and `TASK_MAX` (64) for `make -j`.
-      Both are cheap `kmalloc`'d tables (commit cd04ef5); size them to the
-      parallelism a build driver asks for rather than a fixed small cap.
+- [x] Raise the process and task caps for `make -j`. Done: `LINUX_NPROC` is 256
+      and `TASK_MAX` 320 (see the live-process ceiling item above), and the
+      `shareds`/`procs` tables are `kmalloc`'d, so the cap costs memory only as
+      slots fill. The remaining idea, making the cap configurable per run rather
+      than a fixed constant, is declined for now: `LINUX_NPROC` is also a
+      compile-time bound on static arrays (`fwaiters[LINUX_NPROC * 2]` in
+      linuxelf.c, `net_waiting[TASK_MAX]` in net.c) and on several hot scan
+      loops, so making it dynamic is a cross-file refactor out of proportion to
+      the benefit at 256/320. Raise the constant if a workload needs more.
 - [ ] Cross-compilation note, not a blocker: producing aarch64 output on an
       x86-64 host is just running a cross-toolchain, which the sandbox already
       runs as ordinary native-arch binaries, so it needs no guest change. A
