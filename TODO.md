@@ -436,6 +436,74 @@ confirm a fix.
       corrupted or hit `ENOMEM`) running clean, and the fast-path switch staying
       lock-free (confirm the common case takes no mm lock).
 
+## riscv64 guest backend (prospective port)
+
+Scoped 2026-12-25, not started. jotun runs x86-64 and arm64 guests; a third
+architecture, riscv64, would let it run unmodified Linux/riscv64 binaries. There
+is no riscv64 hardware here, so this runs under QEMU (and under QEMU's KVM-at-EL-
+equivalent for the guest hypervisor), the same emulation-only story as aarch64
+now has. The work is comparable in size to the arm64 port. The shared guest code
+is already arch-clean (the arch-specific logic lives in `guest/libos/arch/*`,
+with only a handful of `__aarch64__`/`__x86_64__` conditionals in `linuxelf.c`,
+`task.c`, and the headers), so most of the port is a new
+`guest/libos/arch/riscv64*` set plus small shared-code additions.
+
+Central design decision, settled before coding: the privilege model. x86-64 and
+arm64 use jotun's ring-0 collapse (user code runs at the kernel's privilege:
+ring 0 on x86, EL1t vs EL1h on arm64, distinguished by the stack-pointer select).
+riscv has no EL1t/EL1h analog, and `ecall` from U-mode traps to S-mode by the
+architecture, so the natural riscv64 shape is a real S-mode-kernel / U-mode-user
+split rather than a collapse. That is a divergence from the other two backends
+and the first thing to pin down, since it shapes the trap entry, `sstatus.SPP`
+handling, and user-memory access. (A collapse that runs user code in S-mode is
+possible but fights the `ecall` model.)
+
+Components, mirroring the arm64 backend:
+
+- [ ] `guest/libos/arch/riscv64_boot.S`: entry, stack setup, `stvec` trap
+      vector, enable paging via `satp`, hand off to the generic boot.
+- [ ] `guest/libos/arch/riscv64.c`: arch init (CSRs, `stvec`, timer via the SBI
+      timer or the Sstc extension, per-cpu via `tp`/`sscratch`), the
+      `arch_asid_bits()` analog (riscv `satp.ASID` is up to 16 bits, width
+      implementation-defined, so the same exhaustion question as arm64 applies),
+      and any cache/fence maintenance (`fence.i` for I/D coherence after loading
+      code).
+- [ ] `guest/libos/arch/riscv64_ctx.S`: task context switch (save/restore the
+      callee-saved integer and FP registers).
+- [ ] `guest/libos/arch/riscv64_linuxsys.S`: the trap/`ecall` entry trampoline
+      that builds a trapframe and dispatches, plus the signal-return path.
+- [ ] `guest/libos/arch/riscv64_vmspace.c` / `.h`: Sv39 page tables (3-level,
+      4 KiB pages, 39-bit VA) as the baseline, Sv48 optional; per-address-space
+      with the ASID in `satp`; `sfence.vma` with ASID on teardown; demand paging
+      and COW, matching the existing vmspace contract. 4 KiB is the only page
+      size (no 16 KiB-granule split like Apple arm64), so `VM_PAGE` is 4 KiB.
+- [ ] `guest/libos/arch/riscv64_uaccess.S`: user copy-in/out with fault
+      handling, honoring `sstatus.SUM` for the S/U split.
+- [ ] `guest/libos/arch/riscv64_linuxabi.h`: the riscv64 Linux ABI. riscv64 uses
+      the `asm-generic` syscall table (close to arm64's), the generic `struct
+      stat` layout (same as arm64's generic layout), and its own signal frame
+      and `ucontext`. Verify the `clone` argument order and the fault/`scause`
+      decoding to signal mapping.
+
+Shared-code and build touch points:
+
+- [ ] Add `__riscv`/`__riscv64` branches where `linuxelf.c`, `task.c`,
+      `linux_arch.h`, and `vmspace.h` currently fork on arch: `struct stat`
+      layout, `clone` argument order, the signal frame, fault decoding, and the
+      TLS register (riscv TLS is `tp`).
+- [ ] Makefile: a `riscv64` `GUEST_ARCH` arm with its `LIBOS_ARCH` source list
+      and the clang target triple (`riscv64-unknown-none-elf`, `lld`).
+- [ ] Host `vmm_kvm.c`: riscv64 KVM differs from x86/arm64 (its own one-reg
+      register API, SBI, `satp`/CSR setup, timer). Since there is no riscv64 host
+      here, running is via QEMU, so the host side is exercised the same nested
+      way as aarch64.
+
+Acceptance, smallest first (each under QEMU, since there is no hardware): a
+riscv64 static hello reaches `exit_group(0)`; then linux-smoke; then the dynamic
+path. There is no way to runtime-test any of this in the current environment
+(network is blocked, so a riscv64 rootfs and kernel cannot be fetched), so this
+stays a scope until a networked or riscv64-capable environment is available.
+
 ## Investigations (unscheduled, feasibility unknown)
 
 Research items captured so they are not lost. Each needs a feasibility pass
