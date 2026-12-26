@@ -267,7 +267,7 @@ aarch64/KVM (pumpkin, 4 KiB granule) `make -j4 Image` produced a valid
 0x38) plus an 89 MiB `vmlinux`. With the Mac's S2+S3 this closes the matrix:
 every host builds a real kernel from source in-guest.
 
-The pumpkin build exposed a `cc1` corruption bug, not yet root-caused. The first
+The pumpkin build exposed a `cc1` corruption bug, since root-caused. The first
 run hit a reproducible internal compiler error (`internal compiler error: in
 ggc_set_mark, at ggc-page.cc:1551`) while compiling a trivial file
 (`net/sched/sch_blackhole.o`), and the error repeated on the in-process serial
@@ -283,10 +283,25 @@ aged state), while the passing one started clean. No preemption was involved:
 has no `name` line and ran non-interactively, so there was no device-rouse
 source either. Both builds ran purely cooperatively. The signal is therefore
 guest state that accumulates over heavy fork/exec/exit churn and eventually
-corrupts a `cc1` heap, not an asynchronous interrupt. It is recorded here, not
-yet root-caused or fixed; the candidates are the physical-frame allocator, the
-per-process page-table teardown, and the kernel heap under sustained process
-turnover.
+corrupts a `cc1` heap, not an asynchronous interrupt.
+
+Root cause (2026-12-25, by code audit): arm64 ASID exhaustion. The arm64 backend
+tags each address space with an 8-bit ASID and reloads TTBR0 on a context switch
+with no TLB flush, so the ASID alone keeps each space's not-global user entries
+distinct. Only 255 ASIDs are usable (0 is the boot map), but `LINUX_NPROC` is
+256, so a build that peaks at 256 live spaces exhausted the pool; `vmspace_new`
+did not check, so the new space ran with ASID 0 and aliased the kernel map and
+every other exhausted space in the TLB, letting one process read and corrupt
+another's memory. This matches every symptom: arm64-only (x86 flushes on every
+CR3 load), accumulates only at a concurrency peak above 255, needs no preemption
+(cooperative switches still reload TTBR0), and clears on a fresh process. An
+exhaustion guard now refuses ASID 0 and returns `ENOMEM` instead (commit
+76290ca), turning the silent corruption into a clean, recoverable failure; a
+related `clone_one` `phys_ref` leak was fixed alongside (ec3e2b3). A full fix
+that supports 256 or more concurrent spaces (16-bit ASIDs or rolling ASID
+generations) is scoped in TODO.md but blocked on hardware: pumpkin was taken out
+of service, and it was the only 4 KiB-granule arm64 KVM box that could reproduce
+or verify this. See TODO.md, "arm64 ASID space".
 
 ## Runbook: aarch64 kernel on macOS/HVF, step by step
 
