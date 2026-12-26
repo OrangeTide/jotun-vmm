@@ -135,6 +135,8 @@ static unsigned g_entries;      /* table entries: 512 (4K) or 2048 (16K) */
 static uint64_t g_addr;         /* output-address field mask */
 static uint64_t g_tcr;          /* TCR_EL1 value including TG0 */
 static int      g_three;        /* 4K: a level-1 root above the level-2 (3 levels) */
+static unsigned g_asid_bits;    /* ASID width the CPU implements: 8 or 16 */
+static uint64_t g_asid_max;     /* 1 << g_asid_bits: ASIDs run 0..g_asid_max-1 */
 
 #define L1I(va)   (((va) >> g_l1shift) & (g_entries - 1))
 #define L2I(va)   (((va) >> g_l2shift) & (g_entries - 1))
@@ -325,7 +327,7 @@ phys_free(uint64_t frame)
 }
 
 /* Map a table frame, or a vmspace handle, to its kernel pointer. g_addr masks off
- * both the low bits and the ASID a vmspace handle carries in bits[55:48], so this
+ * both the low bits and the ASID a vmspace handle carries in bits[63:48], so this
  * accepts a bare frame or a vmspace_t alike. */
 static uint64_t *
 tbl(uint64_t frame)
@@ -348,18 +350,42 @@ pte_frame16(uint64_t e)
     return pte_frame(e) & ~(VM_PAGE - 1);
 }
 
-/* ASID allocator: a bitmap of the 255 usable ASIDs (0 is the boot map). */
-static uint64_t asid_used[4] = { 1 };
+/* ASID allocator: a bitmap of the usable ASIDs (0 is the boot map, never handed
+ * out). asid_init sizes it to the CPU's ASID width at boot: 256 bits on an 8-bit
+ * part, 65536 (8 KiB) on a 16-bit part. A rotating cursor keeps allocation O(1)
+ * in the common case rather than rescanning the whole bitmap on each fork or
+ * execve; the bitmap stays the source of truth. */
+static uint64_t *asid_used;     /* g_asid_max bits, kmalloc'd by asid_init */
+static uint64_t  asid_words;    /* words in asid_used */
+static uint64_t  asid_next = 1; /* next ASID to try (0 is reserved) */
+
+static void
+asid_init(void)
+{
+    asid_words = (g_asid_max + 63) / 64;
+    asid_used = kmalloc(asid_words * sizeof *asid_used);
+    if (!asid_used) {
+        con_puts("asid: bitmap alloc failed\n");
+        arch_halt();
+    }
+    memset(asid_used, 0, asid_words * sizeof *asid_used);
+    asid_used[0] = 1;           /* ASID 0 is the kernel/boot map */
+}
 
 static uint64_t
 asid_alloc(void)
 {
     unsigned long lk = mm_acquire();
-    for (int i = 0; i < 256; i++) {
+    /* One pass over the usable range from the cursor, so every ASID is tried
+     * once before reporting exhaustion. */
+    for (uint64_t n = 1; n < g_asid_max; n++) {
+        uint64_t i = asid_next;
+        if (++asid_next >= g_asid_max)
+            asid_next = 1;      /* wrap past the reserved ASID 0 */
         if (!(asid_used[i >> 6] & (1ULL << (i & 63)))) {
             asid_used[i >> 6] |= (1ULL << (i & 63));
             mm_release(lk);
-            return (uint64_t)i;
+            return i;
         }
     }
     mm_release(lk);
@@ -842,8 +868,9 @@ vmspace_new(void)
      * tbl() masks the ASID off to recover the table address. */
     uint64_t asid = asid_alloc();
     if (asid == 0) {
-        /* The ASID space is exhausted (more live address spaces than the 255
-         * usable ASIDs). Running with ASID 0 would alias this space with the
+        /* The ASID space is exhausted (more live address spaces than the usable
+         * ASIDs: 255 on an 8-bit part, 65535 on a 16-bit one). Running with
+         * ASID 0 would alias this space with the
          * kernel map and every other exhausted space in the TLB -- switches do
          * no flush and rely on the ASID alone -- and silently corrupt memory.
          * Fail cleanly instead; the caller turns this into ENOMEM. */
@@ -883,6 +910,14 @@ geom_detect(void)
     __asm__ volatile ("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
     unsigned tgran16 = (unsigned)((mmfr0 >> 20) & 0xf);
 
+    /* ASID width: ID_AA64MMFR0_EL1.ASIDBits (bits[7:4]) is 0b0010 for 16-bit,
+     * otherwise 8-bit. A 16-bit pool (65535 usable) leaves LINUX_NPROC range, so
+     * asid_alloc never falls back to ASID 0 and the exhaustion aliasing cannot
+     * arise; an 8-bit part (255 usable) keeps the exhaustion guard in
+     * vmspace_new. */
+    g_asid_bits = ((mmfr0 >> 4) & 0xf) == 2 ? 16 : 8;
+    g_asid_max = 1ULL << g_asid_bits;
+
     if (tgran16 != 0) {
         g_hwpage = 0x4000; g_pgshift = 14; g_l2shift = 25;
         g_entries = 2048; g_addr = 0x0000FFFFFFFFC000ULL;
@@ -894,6 +929,13 @@ geom_detect(void)
         g_tcr = TCR_BASE | (0ULL << 14);        /* TG0 = 0b00 */
         g_three = 1;
     }
+
+    /* TCR_EL1.AS (bit 36): select the 16-bit ASID field [63:48] where the CPU
+     * implements it. An 8-bit part leaves it clear and the ASID is [55:48]. The
+     * handle build (asid << 48), g_addr, tbl() and the TLBI operands are already
+     * width-agnostic, so only this bit and the allocator bound change. */
+    if (g_asid_bits == 16)
+        g_tcr |= (1ULL << 36);
 }
 
 void
@@ -980,7 +1022,7 @@ void
 vmspace_switch(vmspace_t as)
 {
     /* The MMU is already on, so this just repoints TTBR0 at the process map. The
-     * handle carries the space's stable ASID in bits[55:48], so no TLB flush is
+     * handle carries the space's stable ASID in bits[63:48], so no TLB flush is
      * needed: the not-global user entries are tagged by ASID. */
     __asm__ volatile ("msr ttbr0_el1, %0" : : "r"(as));
     __asm__ volatile ("isb");
@@ -1046,6 +1088,12 @@ kheap_grow(size_t need)
 void
 kheap_init(void)
 {
+    /* Size and allocate the ASID bitmap first. geom_detect (in arch_mmu_init)
+     * has set g_asid_max, and this runs once on cpu 0 before any process, while
+     * the heap is the bootstrap band and bring-up is single-threaded, so the
+     * kmalloc is safe and the bitmap is ready before the first vmspace_new. */
+    asid_init();
+
     /* One level-3 table covers (g_entries << g_pgshift) of VA: 32 MiB at 16 KiB,
      * 2 MiB at 4 KiB. Allocate enough to span the window. On 4 KiB they hang off
      * one level-2 table installed in every process at L1[heap]. */
@@ -1205,7 +1253,7 @@ vmspace_destroy(vmspace_t as)
         if ((e & 1) && (e & 0x3) == D_TABLE)
             phys_free(pte_frame(e));        /* kernel-image physmap L3 */
     }
-    asid_free((as >> 48) & 0xFF);
+    asid_free((as >> 48) & 0xFFFF);
     phys_free(as & g_addr);                  /* the root table */
 }
 
