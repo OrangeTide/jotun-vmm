@@ -9741,8 +9741,14 @@ do_getdents64(long fd, uint64_t ubuf, unsigned long count)
 #define CLONE_PARENT_SETTID  0x00100000u
 #define CLONE_SETTLS         0x00080000u
 
+/* One counter for both processes and threads: on Linux a tid is drawn from the
+ * same number space as pids, so a thread's tid never equals any process's pid or
+ * another thread's tid. Two counters here once let the first thread clone take
+ * tid 1, colliding with the main thread (also tid 1); musl's __tl_lock keys its
+ * recursive-acquire check on the owner tid, so the colliding child mistook the
+ * parent's held lock for its own, skipped blocking, and unlinked a thread-list
+ * node the parent had not linked yet (a null next/prev, SIGSEGV at exit). */
 static int next_pid = 1;
-static int next_tid = 1;
 
 /* The task function for a new thread or forked child: its trapframe was set so
  * it resumes with rax = 0 (fork/clone return 0 in the child). */
@@ -10092,7 +10098,7 @@ do_clone_thread(uint64_t flags, uint64_t child_stack, uint64_t ptid,
         return -LERR_NOMEM;
     sh->refs++;
     t->sh = sh;
-    t->tid = next_tid++;
+    t->tid = next_pid++;                /* same space as pids; never collides */
     t->ismain = 0;
 
     /* Resume at the clone() site (rax = 0) on the new stack. */
