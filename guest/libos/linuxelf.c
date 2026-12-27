@@ -12486,6 +12486,31 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         do_exit(a1, 0);                 /* this thread only; does not return */
     case SYS_exit_group:
         do_exit(a1, 1);                 /* the whole process; does not return */
+#ifdef SYS_riscv_hwprobe
+    case SYS_riscv_hwprobe: {
+        /* riscv_hwprobe(pairs, pair_count, cpu_count, cpus, flags): report a
+         * baseline rv64gc machine. Each pair is { __s64 key; __u64 value; }; an
+         * unrecognized key is answered with key = -1, as the ABI specifies. The
+         * cpu set and flags are ignored: the guest is uniform. */
+        uint64_t pairs = (uint64_t)a1, n = (uint64_t)a2;
+        for (uint64_t i = 0; i < n; i++) {
+            int64_t key;
+            uint64_t val = 0;
+            if (copy_from_user(&key, pairs + i * 16, sizeof key) < 0)
+                return -LERR_FAULT;
+            switch (key) {
+            case 3: val = 1; break;                 /* BASE_BEHAVIOR_IMA */
+            case 4: val = (1u << 0) | (1u << 1); break; /* IMA_EXT_0: FD | C */
+            case 0: case 1: case 2: case 5: break;  /* vendor/arch/impl/perf: 0 */
+            default: key = -1; break;               /* unknown key */
+            }
+            if (copy_to_user(pairs + i * 16, &key, sizeof key) < 0 ||
+                copy_to_user(pairs + i * 16 + 8, &val, sizeof val) < 0)
+                return -LERR_FAULT;
+        }
+        return 0;
+    }
+#endif
 #ifdef SYS_riscv_flush_icache
     case SYS_riscv_flush_icache:
         /* riscv_flush_icache(start, end, flags): make writes to a code region
