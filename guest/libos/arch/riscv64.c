@@ -220,13 +220,49 @@ arch_asid_bits(void)
     return 0;
 }
 
-/* The preemption interrupt controller. Preemption is not wired on RISC-V yet
- * (the first milestone is cooperative), so this is a stub, as on a line-model
- * host. A later step enables the supervisor timer (Sstc/stimecmp) or the host's
- * event line here. */
+/* The preemption timer. The kernel always runs with sstatus.SIE clear, so a
+ * supervisor timer interrupt (STI) is taken only while a Linux process is in
+ * user mode: a trap to S-mode from a lower privilege is always taken regardless
+ * of SIE, while in S-mode SIE gates it off. Each cpu arms its own stimecmp (the
+ * Sstc extension, CSR 0x14d) and enables sie.STIE; the trap vector rearms it
+ * each tick through riscv_timer_ack. boot_timer_hz() is 0 when preemption is off
+ * (JOTUN_HZ unset, or JOTUN_NO_PREEMPT), leaving the timer disabled and the
+ * guest cooperative. The time CSR runs at the same rate arch_cycles_hz reports. */
+#define RISCV_TIMEBASE_HZ 10000000ULL   /* time CSR ticks per second (QEMU virt) */
+#define SIE_STIE          (1ull << 5)   /* sie: supervisor timer interrupt enable */
+
+static uint64_t g_timer_period;         /* time-CSR ticks between preemptions */
+
+static inline uint64_t
+riscv_rdtime(void)
+{
+    uint64_t t;
+    __asm__ volatile ("rdtime %0" : "=r"(t));
+    return t;
+}
+
+/* Acknowledge the current tick and arm the next one. Writing stimecmp to a time
+ * past the current time deasserts the pending STI, so this both rearms and acks.
+ * Called from the trap vector on every timer interrupt. */
+void
+riscv_timer_ack(void)
+{
+    if (!g_timer_period)
+        return;
+    __asm__ volatile ("csrw 0x14d, %0" : : "r"(riscv_rdtime() + g_timer_period));
+}
+
 void
 arch_apic_init(void)
 {
+    uint32_t hz = boot_timer_hz();
+    if (!hz)
+        return;                         /* preemption off: stay cooperative */
+    g_timer_period = RISCV_TIMEBASE_HZ / hz;
+    if (!g_timer_period)
+        g_timer_period = 1;
+    __asm__ volatile ("csrw 0x14d, %0" : : "r"(riscv_rdtime() + g_timer_period));
+    __asm__ volatile ("csrs sie, %0" : : "r"(SIE_STIE) : "memory");
 }
 
 void

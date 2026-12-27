@@ -324,6 +324,15 @@ setup_bootinfo(struct guest *gp, int gargc, char **gargv, char **envv,
     }
     b->ram_size = gp->gm.size;
     b->timer_hz = g_timer_hz;       /* 0 when no preemption timer is running */
+#if defined(__riscv)
+    /* The riscv guest has no host-driven interrupt line: it self-times its
+     * preemption off the Sstc supervisor timer, gated on this field, and bases
+     * its clock on the time CSR rather than the host tick. So fold the
+     * JOTUN_NO_PREEMPT opt-out into the field here (on x86-64 and arm64 the host
+     * gates injection instead and the field stays the clock rate). */
+    if (getenv("JOTUN_NO_PREEMPT"))
+        b->timer_hz = 0;
+#endif
 
     /* The host's real wall-clock time, so the guest's realtime clock starts near
      * now rather than a fixed epoch. A file the guest creates then post-dates

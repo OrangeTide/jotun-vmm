@@ -88,7 +88,26 @@ outer deadline. It needs `qemu-system-riscv64`, docker with a riscv64 binfmt
 handler, and network for the build dependencies and the rootfs; it checks and
 reports if any is missing.
 
-The guest runs cooperatively (no preemption): the supervisor timer is not yet
-wired, so `JOTUN_HZ` is left unset, as the arm64 bring-up did before its
-preemption arc. Wiring `stimecmp` (or the SBI timer) and the trap vector's
-`user_irq` path is the remaining work; it is not needed for the suite.
+## Preemption
+
+Preemption is wired and on by default in the runner (`JOTUN_HZ=100`). The guest
+self-times: each cpu arms its own `stimecmp` (the Sstc extension, CSR `0x14d`)
+to `rdtime` plus one period and enables `sie.STIE` in `arch_apic_init`. The
+kernel always runs with `sstatus.SIE` clear, so a supervisor timer interrupt is
+taken only while a Linux process is in user mode; a trap to S-mode from a lower
+privilege is always taken regardless of SIE, so no host injection is needed. The
+trap vector's `user_irq` path saves the preempted user's full FP state on the
+kernel stack, rearms `stimecmp` (which also acks the tick), calls `irq_event`
+with cpl=3 to run the device hooks and reschedule, then restores FP and returns
+to whatever process is now current. `kirq` acks a stray kernel-mode tick and
+returns without rescheduling, keeping the kernel cooperative. `boot_timer_hz()`
+is 0 when `JOTUN_HZ` is unset or `JOTUN_NO_PREEMPT` is set, which leaves the
+timer disabled and the guest cooperative.
+
+`linuxpreempt` (a cpu-bound loop that must be interrupted so a peer task runs)
+passes under the preemptive runner. `linuxitimer` is excluded from the suite:
+its `getitimer` remaining-time read arms a 50 ms one-shot and reads it back,
+but under the nested TCG double-emulation more than 50 ms of emulated time
+elapses between the two syscalls, so the timer has already expired. Its SIGALRM
+delivery and repeating-interval tests do pass, so the interval-timer path itself
+is correct; only that one wall-clock-sensitive read is unreliable here.

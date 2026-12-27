@@ -193,9 +193,39 @@ user_fault:
 
 /* ---- interrupt from user ------------------------------------------------ */
 user_irq:
-    /* No interrupt source is enabled in this cut (preemption is not wired yet),
-     * so an interrupt here is unexpected: report it. A later step acks the
-     * supervisor timer and calls the scheduler event hook. */
+    /* The full integer trapframe is already saved (user_trap). Only the
+     * supervisor timer interrupt drives preemption; anything else is
+     * unexpected. scause has its high (interrupt) bit set, so mask it to compare
+     * the cause code. */
+    csrr    t1, scause
+    slli    t1, t1, 1
+    srli    t1, t1, 1
+    li      t2, 5                   /* supervisor timer interrupt */
+    bne     t1, t2, user_irq_bad
+
+    /* The preempted user's full FP state is live. Save it on this thread's
+     * kernel stack across the handler so neither the handler's C code nor a task
+     * it switches to can clobber it; restore it before the return. The area is
+     * ARCH_FPSTATE_SIZE (512) bytes and keeps sp 16-byte aligned. It stays below
+     * sp across the reschedule, so parking and resuming this stack finds it
+     * intact, mirroring the arm64 el0_irq path. */
+    addi    sp, sp, -512
+    mv      a0, sp
+    call    arch_fpstate_save
+
+    call    riscv_timer_ack         /* rearm stimecmp; acknowledges this tick */
+
+    li      a0, 3                   /* cpl = user: irq_event may reschedule */
+    call    irq_event
+
+    mv      a0, sp
+    call    arch_fpstate_restore
+    addi    sp, sp, 512
+
+    ld      t0, PC_LPROC(tp)        /* a reschedule may have changed the process */
+    j       restore_tf
+
+user_irq_bad:
     mv      a0, t0                  /* regs: trapframe base (regs[0]=pc, regs[i]=xi) */
     csrr    a1, scause
     csrr    a2, stval
@@ -337,6 +367,18 @@ kretry:
     sret
 
 kirq:
+    /* The kernel runs with sstatus.SIE clear, so a timer tick is never expected
+     * here, but a stray supervisor timer interrupt must be acknowledged rather
+     * than reported fatal: ack it and return without rescheduling (the kernel is
+     * cooperative). Anything else falls through to the report. The kernel-trap
+     * frame is intact on sp across the C call, and kretry restores it. */
+    csrr    t1, scause
+    slli    t1, t1, 1
+    srli    t1, t1, 1
+    li      t2, 5                   /* supervisor timer interrupt */
+    bne     t1, t2, kreport
+    call    riscv_timer_ack
+    j       kretry
 kreport:
     /* Unrecoverable kernel fault (or unexpected interrupt): report the saved
      * frame. riscv_fault_report wants regs[1..31] at regs+8.., so pass sp-8 so

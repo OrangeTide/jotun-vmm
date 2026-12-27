@@ -511,8 +511,10 @@ exercised at runtime yet):
 - [x] `guest/libos/arch/riscv64.c`: the arch seam (MMIO console/halt on the
       device band, `fence.i` icache sync, `stvec` install, FPU via `sstatus.FS`,
       SUM-clear harden, `sstatus.SIE` irq save/restore, per-cpu in `tp`,
-      `cpu_relax` pause hint, the fault reporter). Timer/preemption is a stub
-      (`arch_apic_init`), and `arch_asid_bits` returns 0 (see above).
+      `cpu_relax` pause hint, the fault reporter, and the preemption timer:
+      `arch_apic_init` arms the Sstc `stimecmp` CSR and enables `sie.STIE`, and
+      `riscv_timer_ack` rearms it each tick). `arch_asid_bits` returns 0 (see
+      above).
 - [x] `guest/libos/arch/riscv64_ctx.S`: context switch saving `ra`, `s0-s11` and
       the full `f0-f31`/`fcsr` state, plus the `arch_fpstate_*` helpers.
 - [x] `guest/libos/arch/riscv64_linuxsys.S`: the `stvec` trap vector, the ecall
@@ -569,9 +571,15 @@ the physmap's kernel-image gigapage is split for read-only text; and syscall 259
 (`riscv_flush_icache`) is served. Plus two shared bugs the port exposed: the
 O_DIRECTORY/O_NOFOLLOW flag values were wrong for the asm-generic ABI (arm64 as
 well as riscv64), and three test programs needed riscv64 arms (a machine-code
-stub, the no-trap integer divide, and the rt_sigreturn number). Still TODO:
-preemption (the supervisor timer is not yet wired; the suite runs cooperatively,
-as the arm64 bring-up did), and the dynamic-glibc + Go path.
+stub, the no-trap integer divide, and the rt_sigreturn number). The dynamic-glibc
+path runs (served `riscv_hwprobe`, 258, baseline rv64gc) and the Go runtime
+passes. Preemption is wired too: the guest self-times off the Sstc supervisor
+timer (`stimecmp`/`sie.STIE`), taken only in user mode because the kernel keeps
+`sstatus.SIE` clear; `user_irq` saves the user FP state, acks and rearms the
+timer, and reschedules. The runner enables it by default (`JOTUN_HZ=100`) and
+`linuxpreempt` passes. `linuxitimer` is excluded from the suite: its `getitimer`
+remaining-time read of a 50 ms one-shot is unreliable under the nested TCG
+time-dilation (its SIGALRM delivery and repeating-interval tests do pass).
 
 ## Investigations (unscheduled, feasibility unknown)
 
