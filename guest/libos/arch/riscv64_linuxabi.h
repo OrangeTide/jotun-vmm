@@ -143,6 +143,9 @@
 #define SYS_mmap            222
 #define SYS_mprotect        226
 #define SYS_msync           227
+/* RISC-V arch-specific: user code cannot issue fence.i, so it asks the kernel to
+ * make writes to an instruction region visible to the fetch path. */
+#define SYS_riscv_flush_icache 259
 #define SYS_shmget          194
 #define SYS_shmctl          195
 #define SYS_shmat           196

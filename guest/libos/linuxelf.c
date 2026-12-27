@@ -119,17 +119,13 @@
 #define O_TRUNC     0x0200
 #define O_APPEND    0x0400
 #define O_NONBLOCK  0x0800      /* non-blocking: reads/writes return EAGAIN not block */
-/* These two differ by architecture: arm64 and riscv64 (the asm-generic ABI)
- * give 0x4000/0x8000, while x86-64 gives 0x10000/0x20000 to O_DIRECTORY and
- * O_NOFOLLOW. */
-#if defined(__aarch64__) || defined(__riscv)
-#define O_DIRECTORY 0x4000
-#define O_NOFOLLOW  0x8000      /* do not follow a symlink at the final component */
-#else
+/* x86-64, arm64 and riscv64 agree on these: musl's x86_64 bits and its generic
+ * bits (used by arm64 and riscv64) both give O_DIRECTORY 0x10000 and O_NOFOLLOW
+ * 0x20000. The one difference is O_LARGEFILE, which is 0 on x86-64 but 0x8000 on
+ * the asm-generic ABI, where musl sets it on every open; the guest ignores it. */
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW  0x20000     /* do not follow a symlink at the final component */
-#endif
-#define O_LARGEFILE 0x8000      /* the kernel sets this on every 64-bit open */
+#define O_LARGEFILE 0x8000      /* musl sets this on every asm-generic open */
 #define O_CLOEXEC   0x80000     /* close this fd on execve */
 #define FD_CLOEXEC  1           /* the fcntl F_GETFD/F_SETFD close-on-exec bit */
 
@@ -12490,6 +12486,16 @@ linux_sys_dispatch_inner(long nr, long a1, long a2, long a3, long a4, long a5)
         do_exit(a1, 0);                 /* this thread only; does not return */
     case SYS_exit_group:
         do_exit(a1, 1);                 /* the whole process; does not return */
+#ifdef SYS_riscv_flush_icache
+    case SYS_riscv_flush_icache:
+        /* riscv_flush_icache(start, end, flags): make writes to a code region
+         * visible to instruction fetch. arch_sync_icache issues fence.i, which
+         * is hart-local but sufficient for the single-vcpu guest; a1/a2 bound
+         * the region, a3 is a hart-set flag this ignores. */
+        arch_sync_icache((void *)(uintptr_t)a1,
+                         a2 > a1 ? (size_t)(a2 - a1) : 0);
+        return 0;
+#endif
     default:
         con_puts("[bin] unhandled syscall ");
         put_dec(nr);
