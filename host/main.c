@@ -47,6 +47,8 @@
 #define JOTUN_ARCH "x86_64"
 #elif defined(__aarch64__)
 #define JOTUN_ARCH "aarch64"
+#elif defined(__riscv)
+#define JOTUN_ARCH "riscv64"
 #else
 #define JOTUN_ARCH "unknown"
 #endif

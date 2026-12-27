@@ -389,6 +389,13 @@ EXAMPLE_CC_riscv64 ?= riscv64-linux-musl-gcc
 EXAMPLE_CC ?= $(EXAMPLE_CC_$(ARCH))
 EXAMPLE_BIN_DIR ?=
 
+## Extra link flags for the test programs, per arch. x86-64 and arm64 static
+## non-PIE executables already link at 0x400000, the guest user-window floor
+## (VM_USER_LO). riscv64's default base is 0x10000, well below it, so the ELF
+## loader would reject the segments; lift the text segment to the floor.
+EXAMPLE_LDFLAGS_riscv64 ?= -Wl,-Ttext-segment=0x400000
+EXAMPLE_LDFLAGS ?= $(EXAMPLE_LDFLAGS_$(ARCH))
+
 ## The guest preempts Linux user loops by default now, so the preemptible-loop
 ## test makes progress and the rest tolerate the timer. EXAMPLE_SECS caps a run
 ## through a timeout command when one is on PATH, so a regression that hangs
@@ -408,7 +415,7 @@ build/linux%: example/linux%.c | build
 	else \
 	    command -v $(EXAMPLE_CC) >/dev/null 2>&1 || \
 	        { echo "need a static musl compiler on PATH (EXAMPLE_CC=, default $(EXAMPLE_CC)), or set EXAMPLE_BIN_DIR="; exit 1; }; \
-	    $(EXAMPLE_CC) -static -no-pie -O2 -o "$@" "$<"; \
+	    $(EXAMPLE_CC) -static -no-pie -O2 $(EXAMPLE_LDFLAGS) -o "$@" "$<"; \
 	fi
 	@# World-executable regardless of the build umask: a test that drops to a
 	@# non-root uid and re-execs itself (linuxprocsec) needs others-exec on the
@@ -434,7 +441,7 @@ linux-prebuilts:
 	@mkdir -p "$(PREBUILT_DIR)"
 	@n=0; for c in $(wildcard example/linux*.c); do \
 	    p=`basename "$$c" .c`; \
-	    $(EXAMPLE_CC) -static -no-pie -O2 -o "$(PREBUILT_DIR)/$$p" "$$c" || exit 1; \
+	    $(EXAMPLE_CC) -static -no-pie -O2 $(EXAMPLE_LDFLAGS) -o "$(PREBUILT_DIR)/$$p" "$$c" || exit 1; \
 	    n=`expr $$n + 1`; \
 	done; \
 	echo "linux-prebuilts: $$n binaries in $(PREBUILT_DIR)"

@@ -51,6 +51,8 @@ static const char *progname = "joci";
 #define HOST_ARCH_TOKEN "aarch64"
 #elif defined(__x86_64__)
 #define HOST_ARCH_TOKEN "x86_64"
+#elif defined(__riscv)
+#define HOST_ARCH_TOKEN "riscv64"
 #else
 #define HOST_ARCH_TOKEN "unknown"
 #endif
@@ -1776,6 +1778,8 @@ map_arch_token(const char *oci_arch, const char *fallback,
     else if (strcmp(a, "arm64") == 0 || strcmp(a, "arm64v8") == 0 ||
              strcmp(a, "aarch64") == 0)
         a = "aarch64";
+    else if (strcmp(a, "riscv64") == 0)
+        a = "riscv64";
     snprintf(out, IMAGESET_VARIANTLEN, "%s", a);
 }
 
