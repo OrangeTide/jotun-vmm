@@ -30,6 +30,8 @@
 #include "arch/x86_64_vmspace.h"
 #elif defined(__aarch64__)
 #include "arch/arm64_vmspace.h"
+#elif defined(__riscv)
+#include "arch/riscv64_vmspace.h"
 #else
 #error "no vmspace backend for this architecture"
 #endif

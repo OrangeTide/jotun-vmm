@@ -12,6 +12,8 @@
 #include "arch/x86_64_linuxabi.h"
 #elif defined(__aarch64__)
 #include "arch/arm64_linuxabi.h"
+#elif defined(__riscv)
+#include "arch/riscv64_linuxabi.h"
 #else
 #error "no Linux-compat backend for this architecture"
 #endif

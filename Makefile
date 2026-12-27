@@ -244,17 +244,36 @@ joci: $(JOCI_SRC)
 # toolchain).
 BUNDLE_ARCHS ?= x86_64 aarch64
 
+# The integer-only guest build turns off the FPU per arch: x86-64 and arm64 use
+# -mgeneral-regs-only, which RISC-V's clang does not accept, so there the FPU is
+# dropped by building for the integer march (rv64imac, soft-float ABI) instead.
+# GUEST_BASE is FPU-agnostic; the template adds NOFP_<arch> to the integer units
+# and FP_<arch> to the one FP unit (fmtfloat).
 GUEST_BASE = -ffreestanding -fno-pic -fno-pie -nostdlib -fno-builtin -Iabi \
-    -fno-asynchronous-unwind-tables -mgeneral-regs-only \
+    -fno-asynchronous-unwind-tables \
     -Wl,-e_start -Wl,--build-id=none
-GUEST_BASE_FP = $(filter-out -mgeneral-regs-only,$(GUEST_BASE))
+GUEST_BASE_FP = $(GUEST_BASE)
 
 CROSSCC_x86_64  ?= clang --target=x86_64-unknown-none-elf $(FUSE_LD)
 CROSSCC_aarch64 ?= clang --target=aarch64-unknown-none-elf $(FUSE_LD)
+CROSSCC_riscv64 ?= clang --target=riscv64-unknown-none-elf $(FUSE_LD)
 TEXT_x86_64  := 0x100000
 TEXT_aarch64 := 0x200000
+TEXT_riscv64 := 0x200000
 AFLAGS_x86_64  :=
 AFLAGS_aarch64 := -mno-outline-atomics
+# medany: a RISC-V kernel is addressed from an arbitrary 2 GiB region, not pinned
+# near address 0 the way the default medlow model assumes.
+AFLAGS_riscv64 := -mcmodel=medany
+NOFP_x86_64  := -mgeneral-regs-only
+NOFP_aarch64 := -mgeneral-regs-only
+NOFP_riscv64 := -march=rv64imac -mabi=lp64
+FP_x86_64  :=
+FP_aarch64 :=
+# rv64gc makes the F/D instructions available for the FP unit, but the ABI stays
+# lp64 (soft-float calling convention) to match the integer units: RISC-V refuses
+# to link objects built with different float ABIs.
+FP_riscv64 := -march=rv64gc -mabi=lp64
 ASRC_x86_64  := guest/libos/arch/x86_64.c guest/libos/arch/x86_64_ctx.S \
     guest/libos/arch/x86_64_isr.S guest/libos/arch/x86_64_boot.S \
     guest/libos/arch/x86_64_linuxsys.S guest/libos/arch/x86_64_fault.S \
@@ -262,6 +281,9 @@ ASRC_x86_64  := guest/libos/arch/x86_64.c guest/libos/arch/x86_64_ctx.S \
 ASRC_aarch64 := guest/libos/arch/arm64.c guest/libos/arch/arm64_ctx.S \
     guest/libos/arch/arm64_boot.S guest/libos/arch/arm64_linuxsys.S \
     guest/libos/arch/arm64_vmspace.c guest/libos/arch/arm64_uaccess.S
+ASRC_riscv64 := guest/libos/arch/riscv64.c guest/libos/arch/riscv64_ctx.S \
+    guest/libos/arch/riscv64_boot.S guest/libos/arch/riscv64_linuxsys.S \
+    guest/libos/arch/riscv64_vmspace.c guest/libos/arch/riscv64_uaccess.S
 
 # Generate the cross-build rule for one arch: the kernel (libos) under
 # build/img/<arch>/. Used only for arches other than this host's.
@@ -269,16 +291,16 @@ define IMG_ARCH_template
 build/img/$(1):
 	mkdir -p build/img/$(1)
 build/img/$(1)/fmtfloat.o: guest/libos/fmtfloat.c guest/libos/fmtfloat.h | build/img/$(1)
-	$(2) $$(GUEST_BASE_FP) $(4) -Iguest/libos -c -o $$@ $$<
+	$(2) $$(GUEST_BASE_FP) $$(FP_$(1)) $(4) -Iguest/libos -c -o $$@ $$<
 build/img/$(1)/kernel: $$(LIBOS_SRC_COMMON) $(5) build/img/$(1)/fmtfloat.o | build/img/$(1)
-	$(2) $$(GUEST_BASE) $(4) -Iguest/libos -Wl,-Ttext=$(3) \
+	$(2) $$(GUEST_BASE) $$(NOFP_$(1)) $(4) -Iguest/libos -Wl,-Ttext=$(3) \
 	    '-Wl,--defsym,__ktext_start=ADDR(.text)' \
 	    '-Wl,--defsym,__ktext_end=ADDR(.rodata)+SIZEOF(.rodata)' \
 	    '-Wl,--defsym,__kdata_start=ADDR(.data)' \
 	    -o $$@ $$(LIBOS_SRC_COMMON) $(5) build/img/$(1)/fmtfloat.o
 endef
 
-NONNATIVE_ARCHS := $(filter-out $(GUEST_ARCH),x86_64 aarch64)
+NONNATIVE_ARCHS := $(filter-out $(GUEST_ARCH),x86_64 aarch64 riscv64)
 $(foreach a,$(NONNATIVE_ARCHS),$(eval $(call IMG_ARCH_template,$(a),$(CROSSCC_$(a)),$(TEXT_$(a)),$(AFLAGS_$(a)),$(ASRC_$(a)))))
 
 # The kernel for one arch: the native arch reuses the top-level build, every

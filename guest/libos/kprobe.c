@@ -27,6 +27,8 @@ extern char __ktext_start[];
  * page executes, the call simply returns and the probe reports failure. */
 #if defined(__aarch64__)
 #define KPROBE_RET 0xd65f03c0u          /* ret */
+#elif defined(__riscv)
+#define KPROBE_RET 0x00008067u          /* ret (jalr x0, 0(ra)) */
 #else
 #define KPROBE_RET 0xc3c3c3c3u          /* ret; ret; ret; ret */
 #endif

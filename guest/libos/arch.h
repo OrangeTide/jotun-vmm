@@ -36,6 +36,9 @@ void *stack_init(void *stack, size_t size, void (*entry)(void));
  * arch_fpstate_save or stack_init_fp are this size. */
 #if defined(__aarch64__)
 #define ARCH_FPSTATE_SIZE 528
+#elif defined(__riscv)
+/* RV64 F/D: 32 double registers (8 bytes each) plus fcsr, with headroom. */
+#define ARCH_FPSTATE_SIZE 512
 #else
 #define ARCH_FPSTATE_SIZE 1024
 #endif

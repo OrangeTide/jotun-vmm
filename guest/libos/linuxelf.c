@@ -13,7 +13,7 @@
 
 #include "print.h"
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__riscv)
 
 #include "arch.h"
 #include "boot.h"
@@ -37,6 +37,8 @@
 /* The uname machine string, the name Linux reports for this architecture. */
 #if defined(__aarch64__)
 #define UNAME_MACHINE "aarch64"
+#elif defined(__riscv)
+#define UNAME_MACHINE "riscv64"
 #else
 #define UNAME_MACHINE "x86_64"
 #endif
@@ -117,9 +119,10 @@
 #define O_TRUNC     0x0200
 #define O_APPEND    0x0400
 #define O_NONBLOCK  0x0800      /* non-blocking: reads/writes return EAGAIN not block */
-/* These two differ by architecture: arm64 gives 0x10000 and 0x20000 to O_DIRECT
- * and O_LARGEFILE, and musl passes the latter on every open. */
-#if defined(__aarch64__)
+/* These two differ by architecture: arm64 and riscv64 (the asm-generic ABI)
+ * give 0x4000/0x8000, while x86-64 gives 0x10000/0x20000 to O_DIRECTORY and
+ * O_NOFOLLOW. */
+#if defined(__aarch64__) || defined(__riscv)
 #define O_DIRECTORY 0x4000
 #define O_NOFOLLOW  0x8000      /* do not follow a symlink at the final component */
 #else
@@ -300,10 +303,10 @@ struct iovec {
 
 /* The Linux struct stat the stat/fstat/newfstatat syscalls fill. Its layout is
  * architecture-specific: x86-64 orders st_nlink before st_mode, while the
- * generic layout AArch64 uses puts a 32-bit st_mode first, so the field offsets
- * up to st_size differ. The field names match across both, so fill_stat and the
- * stat handlers are written once against them. */
-#if defined(__aarch64__)
+ * generic layout AArch64 and RISC-V use puts a 32-bit st_mode first, so the
+ * field offsets up to st_size differ. The field names match across both, so
+ * fill_stat and the stat handlers are written once against them. */
+#if defined(__aarch64__) || defined(__riscv)
 struct linux_stat {
     uint64_t st_dev;
     uint64_t st_ino;
@@ -3361,6 +3364,11 @@ proc_generate(const char *key, struct pgen *g)
                            "Features\t: fp asimd\n"
                            "CPU implementer\t: 0x00\n"
                            "CPU architecture: 8\n\n", i);
+#elif defined(__riscv)
+            pgen_printf(g, "processor\t: %d\n"
+                           "hart\t\t: %d\n"
+                           "isa\t\t: rv64imafdc\n"
+                           "mmu\t\t: sv39\n\n", i, i);
 #else
             pgen_printf(g, "processor\t: %d\n"
                            "vendor_id\t: Jotun\n"
@@ -13577,7 +13585,7 @@ void
 linux_elf_run(const char *file)
 {
     (void)file;
-    con_puts("[bin] the Linux binary-compat guest needs x86-64 or arm64\n");
+    con_puts("[bin] the Linux binary-compat guest needs x86-64, arm64 or riscv64\n");
 }
 
 #endif
