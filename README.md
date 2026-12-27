@@ -190,6 +190,8 @@ Linux compatibility:
 - [`doc/signals.md`](doc/signals.md) - signal delivery in the guest.
 - [`doc/preemption.md`](doc/preemption.md) - preempting Linux user threads.
 - [`doc/arm64-bringup.md`](doc/arm64-bringup.md) - bringing up the AArch64 guest.
+- [`doc/riscv64-bringup.md`](doc/riscv64-bringup.md) - bringing up the RISC-V 64
+  guest nested under QEMU: the S/U split, the bugs the run surfaced, how to run it.
 
 Worked builds:
 
