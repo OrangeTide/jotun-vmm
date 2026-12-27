@@ -21,6 +21,14 @@
      KVM_REG_ARM_CORE_REG(name))
 #endif
 
+#if defined(__riscv)
+/* Encode a RISC-V core register id for KVM_SET_ONE_REG from the matching field
+ * in struct kvm_riscv_core (the id carries the field's unsigned-long index). */
+#define RISCV_CORE_REG(name) \
+    (KVM_REG_RISCV | KVM_REG_SIZE_U64 | KVM_REG_RISCV_CORE | \
+     KVM_REG_RISCV_CORE_REG(name))
+#endif
+
 #if defined(__x86_64__)
 /* Identity-map page tables for the guest's long mode, placed low in guest RAM
  * below the ring and the guest image. Three page directories of 512 2 MiB pages
@@ -238,6 +246,13 @@ vmm_vcpu_t* vmm_vcpu_create(vmm_vm_t* vm) {
         free(vcpu);
         return NULL;
     }
+#elif defined(__riscv)
+    // A RISC-V vcpu is runnable straight out of KVM_CREATE_VCPU: it resets in
+    // VS-mode (S-mode from the guest's view) with paging off (satp = Bare) and
+    // the host's ISA, which is what the libOS boots on. The entry pc, boot sp,
+    // and hart id (a0) are set later via VMM_REG_PC / VMM_REG_SP / VMM_REG_ARG.
+    // KVM services the timer, IPI, rfence, and HSM SBI calls in-kernel, so no
+    // firmware or device-tree is needed.
 #else
 #error "unsupported KVM host architecture"
 #endif
@@ -312,6 +327,31 @@ void vmm_vcpu_set_reg(vmm_vcpu_t* vcpu, vmm_reg_t reg, uint64_t value) {
     if (ioctl(vcpu->vcpu_fd, KVM_SET_ONE_REG, &one) < 0) {
         // Handle error
     }
+#elif defined(__riscv)
+    // RISC-V registers are set one at a time through KVM_SET_ONE_REG. The boot
+    // sp is an ordinary GPR (x2), and the hart id rides in a0 (x10), which the
+    // libOS entry (riscv64_boot.S) takes as kmain's first argument.
+    uint64_t id;
+    switch (reg) {
+        case VMM_REG_PC:
+            id = RISCV_CORE_REG(regs.pc);
+            break;
+        case VMM_REG_SP:
+            id = RISCV_CORE_REG(regs.sp);
+            break;
+        case VMM_REG_ARG:
+            id = RISCV_CORE_REG(regs.a0);
+            break;
+        default:
+            return;
+    }
+    struct kvm_one_reg one = {
+        .id = id,
+        .addr = (uint64_t)(uintptr_t)&value,
+    };
+    if (ioctl(vcpu->vcpu_fd, KVM_SET_ONE_REG, &one) < 0) {
+        // Handle error
+    }
 #endif
 }
 
@@ -327,6 +367,14 @@ static uint64_t vcpu_pc(vmm_vcpu_t* vcpu) {
     uint64_t pc = 0;
     struct kvm_one_reg one = {
         .id = ARM64_CORE_REG(regs.pc),
+        .addr = (uint64_t)(uintptr_t)&pc,
+    };
+    ioctl(vcpu->vcpu_fd, KVM_GET_ONE_REG, &one);
+    return pc;
+#elif defined(__riscv)
+    uint64_t pc = 0;
+    struct kvm_one_reg one = {
+        .id = RISCV_CORE_REG(regs.pc),
         .addr = (uint64_t)(uintptr_t)&pc,
     };
     ioctl(vcpu->vcpu_fd, KVM_GET_ONE_REG, &one);
@@ -544,6 +592,19 @@ void vmm_vcpu_run(vmm_vcpu_t* vcpu, vmm_exit_info_t* exit_info) {
             /* The guest can now take an interrupt; run again to inject it. */
             exit_info->reason = VMM_EXIT_REASON_INTR;
             break;
+#if defined(__riscv)
+        case KVM_EXIT_RISCV_SBI:
+            /* jotun's S-mode guest uses MMIO for the console and poweroff and
+             * makes no SBI calls of its own, and KVM services timer/IPI/rfence/
+             * HSM in-kernel, so an SBI call reaching userspace here is not
+             * expected. Satisfy it as a no-op success and re-run rather than
+             * halting; the per-exit JOTUN_DEBUG trace above names it if one ever
+             * appears during bring-up. */
+            run->riscv_sbi.ret[0] = 0;      /* SBI_SUCCESS */
+            run->riscv_sbi.ret[1] = 0;
+            exit_info->reason = VMM_EXIT_REASON_INTR;
+            break;
+#endif
         default:
             fprintf(stderr, "[kvm] unhandled exit reason %u", run->exit_reason);
             if (run->exit_reason == KVM_EXIT_INTERNAL_ERROR)

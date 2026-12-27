@@ -60,9 +60,14 @@ endif
 # instruction. The one exception is the software rasterizer (build/triton.o),
 # built with the FPU on; the guest enables the FPU at boot and preserves FP
 # state across task switches. Works the same under gcc and clang, on both arches.
+# The no-FP flag is per-arch: x86-64 and arm64 use -mgeneral-regs-only, which
+# RISC-V's compiler does not accept, so there the FPU is dropped by building for
+# the integer march (rv64imac, soft-float ABI) instead. Each native branch below
+# adds its own; GUEST_FP_CFLAGS (further down) undoes it for the one FP unit.
 GUEST_CFLAGS = -ffreestanding -fno-pic -fno-pie -nostdlib -fno-builtin -Iabi \
-    -fno-asynchronous-unwind-tables -mgeneral-regs-only \
+    -fno-asynchronous-unwind-tables \
     -Wl,-e_start -Wl,--build-id=none
+GUEST_FP_MARCH =                        # set by the riscv64 branch to swap march
 
 GUEST =
 
@@ -79,7 +84,7 @@ ifeq ($(OS), Darwin)
         guest/libos/arch/arm64_vmspace.c guest/libos/arch/arm64_uaccess.S
     # Keep atomic builtins inline (LL/SC or LSE) rather than calling the libgcc
     # outline-atomic helpers, which are absent under -nostdlib.
-    GUEST_CFLAGS += -mno-outline-atomics
+    GUEST_CFLAGS += -mno-outline-atomics -mgeneral-regs-only
     # Apple's toolchain emits Mach-O; produce an ELF with an LLVM ELF target
     # and lld (install with e.g. `brew install lld`). See FUSE_LD above.
     GUEST_CC = clang --target=aarch64-unknown-none-elf $(FUSE_LD)
@@ -98,6 +103,7 @@ else
             guest/libos/arch/x86_64_isr.S guest/libos/arch/x86_64_boot.S \
             guest/libos/arch/x86_64_linuxsys.S guest/libos/arch/x86_64_fault.S \
             guest/libos/arch/x86_64_vmspace.c guest/libos/arch/x86_64_uaccess.S
+        GUEST_CFLAGS += -mgeneral-regs-only
         GUEST_CC = $(CC)
         GUEST_TEXT = 0x100000
     endif
@@ -108,7 +114,22 @@ else
             guest/libos/arch/arm64_boot.S guest/libos/arch/arm64_linuxsys.S \
             guest/libos/arch/arm64_vmspace.c guest/libos/arch/arm64_uaccess.S
         # Inline atomics, not the libgcc outline helpers (absent, -nostdlib).
-        GUEST_CFLAGS += -mno-outline-atomics
+        GUEST_CFLAGS += -mno-outline-atomics -mgeneral-regs-only
+        GUEST_CC = $(CC)
+        GUEST_TEXT = 0x200000
+    endif
+    ifeq ($(ARCH), riscv64)
+        # linux/riscv64: KVM, RV64 guest (built natively inside the nested
+        # qemu-system-riscv64 container; there is no riscv64 hardware here). No
+        # -mgeneral-regs-only on RISC-V: the integer march (rv64imac, lp64 ABI)
+        # drops the FPU instead, and the one FP unit swaps to rv64gc via
+        # GUEST_FP_MARCH below, keeping the lp64 ABI so the objects link.
+        GUEST = libos.elf
+        LIBOS_ARCH = guest/libos/arch/riscv64.c guest/libos/arch/riscv64_ctx.S \
+            guest/libos/arch/riscv64_boot.S guest/libos/arch/riscv64_linuxsys.S \
+            guest/libos/arch/riscv64_vmspace.c guest/libos/arch/riscv64_uaccess.S
+        GUEST_CFLAGS += -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany
+        GUEST_FP_MARCH = -march=rv64gc
         GUEST_CC = $(CC)
         GUEST_TEXT = 0x200000
     endif
@@ -171,12 +192,14 @@ LIBOS_SRC_COMMON = guest/libos/main.c guest/libos/mem.c guest/libos/task.c \
     guest/libos/linuxelf.c $(USB_GUEST_SRC)
 LIBOS_SRC = $(LIBOS_SRC_COMMON) $(LIBOS_ARCH)
 
-# The guest is integer-only (-mgeneral-regs-only) except fmtfloat.c, the format
-# engine's floating-point unit, which needs the FPU for printf's f/e/g. Compile
-# it on its own with that flag dropped, then link it with the integer-only
-# sources. The guest enables the FPU at boot and preserves FP state across task
-# switches, so this object's floating point is safe to run.
-GUEST_FP_CFLAGS = $(filter-out -mgeneral-regs-only -Wl%,$(GUEST_CFLAGS))
+# The guest is integer-only except fmtfloat.c, the format engine's floating-point
+# unit, which needs the FPU for printf's f/e/g. Compile it on its own with the
+# no-FP flag dropped, then link it with the integer-only sources. The guest
+# enables the FPU at boot and preserves FP state across task switches, so this
+# object's floating point is safe to run. On RISC-V the no-FP flag is the integer
+# march (rv64imac), so swap it for rv64gc (GUEST_FP_MARCH) while keeping the lp64
+# ABI; on x86-64/arm64 GUEST_FP_MARCH is empty and only -mgeneral-regs-only drops.
+GUEST_FP_CFLAGS = $(filter-out -mgeneral-regs-only -march=rv64imac_zicsr_zifencei -Wl%,$(GUEST_CFLAGS)) $(GUEST_FP_MARCH)
 LIBOS_FP_OBJ = build/fmtfloat.o
 
 build:
@@ -267,7 +290,7 @@ AFLAGS_aarch64 := -mno-outline-atomics
 AFLAGS_riscv64 := -mcmodel=medany
 NOFP_x86_64  := -mgeneral-regs-only
 NOFP_aarch64 := -mgeneral-regs-only
-NOFP_riscv64 := -march=rv64imac -mabi=lp64
+NOFP_riscv64 := -march=rv64imac_zicsr_zifencei -mabi=lp64
 FP_x86_64  :=
 FP_aarch64 :=
 # rv64gc makes the F/D instructions available for the FP unit, but the ABI stays
@@ -362,6 +385,7 @@ SMOKE_BINS  := $(patsubst %,build/%,$(SMOKE_PROGS))
 SMOKE_USER ?=
 EXAMPLE_CC_x86_64  ?= musl-gcc
 EXAMPLE_CC_aarch64 ?= aarch64-linux-musl-gcc
+EXAMPLE_CC_riscv64 ?= riscv64-linux-musl-gcc
 EXAMPLE_CC ?= $(EXAMPLE_CC_$(ARCH))
 EXAMPLE_BIN_DIR ?=
 
@@ -557,6 +581,14 @@ linux-nested:
 ## runs the Go test. See tools/qemu-nested-arm64.sh.
 linux-nested-arm64:
 	./tools/qemu-nested-arm64.sh
+
+## Same idea for riscv64: boot a riscv64 Debian guest under qemu-system-riscv64
+## with the H extension (-cpu max) and run jotun's KVM backend inside it, since
+## there is no native riscv64 host. Very slow (twice emulated). Needs a riscv64
+## binfmt handler and network; it checks and reports if those are missing.
+## NESTED_GO=1 also runs the Go test. See tools/qemu-nested-riscv64.sh.
+linux-nested-riscv64:
+	./tools/qemu-nested-riscv64.sh
 
 ## Run the high-memory test, which needs a guest larger than 4 GiB and so is
 ## not in the default smoke suite. Boots linuxhighmem in a 6 GiB guest.
