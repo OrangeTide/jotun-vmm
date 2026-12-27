@@ -547,22 +547,31 @@ Shared-code and build touch points:
       (`clang --target=riscv64-unknown-none-elf`, lld), `-mcmodel=medany`, and the
       per-arch no-FP / FP flag split described above. `make build/img/riscv64/kernel`
       links a static RISC-V ELF.
-- [ ] Host `vmm_kvm.c`: riscv64 KVM differs from x86/arm64 (its own one-reg
-      register API, SBI, `satp`/CSR setup, timer). Since there is no riscv64 host
-      here, running is via QEMU, so the host side is exercised the same nested
-      way as aarch64. NOT STARTED: this, plus the boot-block/device-band contract
-      the guest boot.S and console assume, is the next arc.
-- [ ] A `linux-nested-riscv64` runner (the analog of `tools/qemu-nested-arm64.sh`)
-      under qemu-system-riscv64 with the H extension, hosting a Linux-KVM that
-      runs jotun-KVM nested. NOT STARTED.
+- [x] Host `vmm_kvm.c`: riscv64 KVM branches alongside x86/arm64. The vcpu is
+      runnable straight out of `KVM_CREATE_VCPU` (resets in VS-mode, `satp` =
+      Bare), so vcpu-init is a no-op; entry `pc`, boot `sp`, and hart id (`a0`)
+      are set through `KVM_SET_ONE_REG` with `KVM_REG_RISCV_CORE`; a
+      `KVM_EXIT_RISCV_SBI` that reaches userspace is a no-op success. The guest
+      uses MMIO for console and poweroff and needs no SBI of its own.
+- [x] A `linux-nested-riscv64` runner (`tools/qemu-nested-riscv64.sh`, the analog
+      of the arm64 one) under qemu-system-riscv64 `-cpu max` (H extension),
+      hosting a Linux-KVM that runs jotun-KVM nested.
 
-Acceptance, smallest first (each under QEMU, since there is no hardware): a
-riscv64 static hello reaches `exit_group(0)`; then linux-smoke; then the dynamic
-path. The guest backend now cross-compiles and links; reaching the first
-acceptance milestone needs the host KVM-riscv backend and the nested runner
-above, and will surface the runtime bugs a cross-link cannot (the trap-entry
-register dance, the Sv39 tables, the context switch, and the physmap refinement
-are all unexercised).
+Acceptance (each under nested QEMU, since there is no hardware): DONE. A riscv64
+static hello reaches `exit_group(0)`; the full linux-smoke suite passes 60/60
+with the kprot self-test (`identity-nowrite`, `physmap-nowrite`, `data-noexec`,
+`user-noaccess`). Bring-up surfaced and fixed the runtime bugs a cross-link
+cannot: the free-list allocator was made lazy (pre-threading every frame cost a
+G-stage fault per frame under nested virtualization); `pf_handle` now declines
+non-page-fault traps (an illegal instruction was re-run in a loop); PROT_NONE
+pages park their frame in an invalid PTE (RISC-V has no present-no-access leaf);
+the physmap's kernel-image gigapage is split for read-only text; and syscall 259
+(`riscv_flush_icache`) is served. Plus two shared bugs the port exposed: the
+O_DIRECTORY/O_NOFOLLOW flag values were wrong for the asm-generic ABI (arm64 as
+well as riscv64), and three test programs needed riscv64 arms (a machine-code
+stub, the no-trap integer divide, and the rt_sigreturn number). Still TODO:
+preemption (the supervisor timer is not yet wired; the suite runs cooperatively,
+as the arm64 bring-up did), and the dynamic-glibc + Go path.
 
 ## Investigations (unscheduled, feasibility unknown)
 
