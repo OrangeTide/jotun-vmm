@@ -176,6 +176,8 @@ child_sigreturn(uint64_t b)
     __asm__ volatile ("mov sp, %0; mov x8, #139; svc #0" : : "r"(b & ~15ull) : "x8");
 #elif defined(__x86_64__)
     __asm__ volatile ("mov %0, %%rsp; mov $15, %%eax; syscall" : : "r"(b) : "rax");
+#elif defined(__riscv)
+    __asm__ volatile ("mv sp, %0; li a7, 139; ecall" : : "r"(b & ~15ull) : "a7");
 #endif
 }
 

@@ -51,6 +51,9 @@ onsegv(int s, siginfo_t *si, void *u)
 /* int f(void) { return 42; } */
 #if defined(__aarch64__)
 static const uint32_t code[] = { 0x52800540, 0xd65f03c0 };
+#elif defined(__riscv)
+/* addi a0, zero, 42 ; ret (jalr zero, 0(ra)) */
+static const uint32_t code[] = { 0x02a00513, 0x00008067 };
 #else
 static const uint8_t code[] = { 0xb8, 42, 0, 0, 0, 0xc3 };
 #endif

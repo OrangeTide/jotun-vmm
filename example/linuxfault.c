@@ -117,6 +117,17 @@ main(void)
     } else {
         check(caught == SIGFPE, "SIGFPE handler ran on divide by zero");
     }
+#elif defined(__riscv)
+    {
+        /* RISC-V integer divide by zero does not trap: the spec defines `div` by
+         * zero to return -1 (and `rem` to return the dividend). The base ISA has
+         * no floating-point trap-enable bits either, so an FP divide by zero only
+         * sets the fflags and never traps. A divide by zero therefore raises no
+         * SIGFPE; confirm the architectural result instead. */
+        volatile int a = 7, b = 0;
+        volatile int q = a / b;             /* div: returns -1, no trap */
+        check(caught == 0 && q == -1, "divide by zero does not trap on RISC-V");
+    }
 #else
     if (sigsetjmp(recover, 1) == 0) {
         /* Both operands are volatile so the compiler emits a real idiv rather
