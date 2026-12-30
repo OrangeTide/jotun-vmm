@@ -132,11 +132,14 @@ Milestones, smallest first, each with its own acceptance test:
       common path needs no `go` toolchain (it cross-builds for the guest arch and
       skips cleanly when `go` is absent). The Go runtime presents as
       `GOMAXPROCS=1` (the guest shows one CPU to the process). Verified on
-      aarch64 too, 2026-12-26, under QEMU TCG (no native arm64 hardware; see the
-      hardware note in the ASID section): `make linux-nested-arm64` with
+      aarch64 too, 2026-12-26, under QEMU TCG (no native arm64 hardware at the
+      time; see the hardware note in the ASID section): `make linux-nested-arm64` with
       `NESTED_GO=1` (`tools/qemu-nested-arm64.sh`) runs the full smoke suite and
       the Go test in a nested arm64 guest (qemu-system-aarch64 with EL2, Linux
-      KVM, jotun-KVM inside), reporting SMOKE 61/0 and GO ok. The runner needs a
+      KVM, jotun-KVM inside), reporting SMOKE 61/0 and GO ok. Verified again on
+      native arm64 KVM, 2026-12-30, on a Raspberry Pi 500 (Cortex-A76, KVM/VHE):
+      `make linux-go` prints `go: ok` and exits clean, no QEMU in the loop. The
+      runner needs a
       networked host with an arm64 binfmt handler, both of which this environment
       has once the binfmt is registered. Bringing it up surfaced two fixes: Go
       links arm64 binaries at a 0x10000 text base below the user-window floor, so
@@ -321,9 +324,11 @@ large build work. Roughly in dependency order:
 - [ ] Cross-compilation note, not a blocker: producing aarch64 output on an
       x86-64 host is just running a cross-toolchain, which the sandbox already
       runs as ordinary native-arch binaries, so it needs no guest change. A
-      native aarch64 guest on an aarch64 host covers the other direction (the
-      arm64 backend exists but its Linux run path is still unexercised locally).
-      What scales a build is the memory and I/O work above, not the target arch.
+      native aarch64 guest on an aarch64 host covers the other direction. That
+      path is now exercised locally (2026-12-30, Raspberry Pi 500, Cortex-A76,
+      native KVM): `make linux-smoke` passes 62/62 and `make linux-go` runs
+      clean, no QEMU in the loop. What scales a build is the memory and I/O work
+      above, not the target arch.
 
 ## arm64 ASID space: exhaustion fix and 16-bit widening
 
@@ -337,25 +342,30 @@ aliasing the kernel map and every other exhausted space in the TLB, and one
 process read another's memory. This is the likely cause of the long-build cc1
 heap corruption on the Pi 4.
 
-Hardware note (2026-12-25, updated 2026-12-26): both native arm64 machines are
-gone. pumpkin (the Cortex-A72 / 4 KiB-granule KVM box, the only machine that
-could reproduce this bug) was taken out of service, and the Apple/HVF Mac is
-unavailable too. aarch64 can now only be run under QEMU (TCG emulation, jotun
-nested under KVM-in-TCG). QEMU does run the ASID boot probe, and under `-cpu max`
-it reports `asid: 16-bit (65535 usable)`. That is the decisive reason QEMU cannot
+Hardware note (2026-12-25, updated 2026-12-26 and 2026-12-30): a native arm64
+KVM box is back, a Raspberry Pi 500 (Cortex-A76, KVM/VHE). It is not the machine
+this bug needs: the A76 reports 16-bit ASIDs and runs a 16 KiB page granule, so
+jotun takes the widened 16-bit path and the pool never exhausts at
+`LINUX_NPROC`, exactly as under QEMU. It does give real-silicon coverage the
+emulator could not (see the 16-bit item below). The machine that could reproduce
+the corruption is still gone: pumpkin (the Cortex-A72 / 4 KiB-granule KVM box,
+8-bit ASIDs, the only machine that could reproduce this bug) was taken out of
+service, and the Apple/HVF Mac is unavailable too. Both the A76 box and QEMU
+report `asid: 16-bit (65535 usable)`, which is the decisive reason neither can
 reproduce the exhaustion bug: with 65535 usable ASIDs and `LINUX_NPROC` 256 the
 pool is never exhausted, so `asid_alloc` never falls back to 0 and the aliasing
-precondition cannot arise. (Even forced to 8 bits, TCG models the MMU in software
-and flushes conservatively, so it would still be unlikely to exhibit the hardware
-TLB aliasing.) Treat QEMU as functional coverage (does the guest boot and run),
-not as validation of the exhaustion fix. Two consequences: the exhaustion guard
-below is the standing fix (it prevents the corruption on any width); and because
-QEMU advertises 16-bit, the 16-bit widening path has now been built and
-functionally validated under QEMU (a 16-bit guest boots and runs the full
-nested smoke suite and Go, 2026-12-26, commit 89e1e5a), even though confirming it
-cures the 8-bit corruption still needs a 4 KiB-granule arm64 KVM machine. Rolling
-generations, whose whole point is the 8-bit-only part, stay deferred until such
-hardware returns.
+precondition cannot arise. (QEMU under `-cpu max` reports the same width; even
+forced to 8 bits, TCG models the MMU in software and flushes conservatively, so
+it would still be unlikely to exhibit the hardware TLB aliasing.) Treat both as
+functional coverage (does the guest boot and run), not as validation of the
+exhaustion fix. The A76 is a step up from QEMU all the same: it is real silicon
+with a real TLB and real KVM, where QEMU was a software-modelled MMU. Two
+consequences: the exhaustion guard below is the standing fix (it prevents the
+corruption on any width); and the 16-bit widening path has now been built and
+functionally validated first under QEMU (2026-12-26, commit 89e1e5a) and then on
+native A76 KVM (2026-12-30), even though confirming it cures the 8-bit corruption
+still needs an 8-bit, 4 KiB-granule arm64 KVM machine. Rolling generations, whose
+whole point is the 8-bit-only part, stay deferred until such hardware returns.
 
 - [x] Refuse a new address space when ASIDs are exhausted, rather than running
       with ASID 0. `vmspace_new` frees the half-built tables and returns 0,
@@ -369,8 +379,9 @@ hardware returns.
       reads back under QEMU `-cpu max` as `asid: 16-bit (65535 usable)`. A read
       on a real Cortex-A72 (expected 8-bit) still needs 4 KiB-granule hardware,
       which is gone (see the hardware note above).
-- [~] (Done and functionally validated under QEMU, 2026-12-26; curing the 8-bit
-      corruption still needs 4 KiB-granule hardware) Widen to 16-bit ASIDs where
+- [~] (Done and functionally validated under QEMU, 2026-12-26, then on native
+      A76 KVM, 2026-12-30; curing the 8-bit corruption still needs an 8-bit,
+      4 KiB-granule machine) Widen to 16-bit ASIDs where
       the CPU supports them (65535 usable), so the concurrency ceiling leaves
       `LINUX_NPROC` range. The handle already carried the ASID in the TTBR0 ASID
       position and `g_addr` already excludes bits [63:48], so `tbl()`, the handle
@@ -391,16 +402,22 @@ hardware returns.
       Fallback: an 8-bit-only CPU leaves `TCR.AS` clear and keeps the earlier
       behavior plus the exhaustion guard, so there is no regression. No host
       change: ASID, TCR, TTBR0, and TLBI are all managed by the guest at EL1.
-      Verification has two tiers. Functional coverage is DONE: under QEMU
-      `-cpu max` the boot probe reads back `asid: 16-bit (65535 usable)`, so the
-      widened path is the one taken, and `make linux-nested-arm64` is green (SMOKE
-      61/0, GO ok, kprot.test all ok, no faults); an unfiltered nested boot
-      confirms the 16-bit line directly. Still OPEN: confirming the fix cures the
-      corruption wants, once 4 KiB-granule hardware exists again, linux-smoke on
-      both a Cortex-A72-class KVM target and an Apple/HVF target, then a workload
-      with more than 255 concurrent processes that previously corrupted (or hit
-      `ENOMEM` after the guard) running clean. If that CPU reports 8-bit, this fix
-      is inert there and rolling ASID generations are the alternative, scoped next.
+      Verification has two tiers. Functional coverage is DONE, now on real
+      silicon: on a Raspberry Pi 500 (Cortex-A76, native KVM/VHE, 16 KiB granule),
+      2026-12-30, the boot probe reads back `asid: 16-bit (65535 usable)`, so the
+      widened path is the one taken, and `make linux-smoke` passes 62/62 with
+      `make linux-go` clean, no QEMU in the loop. The earlier QEMU `-cpu max` run
+      (`make linux-nested-arm64`, SMOKE 61/0, GO ok, 2026-12-26) agrees. This is
+      the first native-hardware exercise of the widened path, with a real TLB and
+      real TTBR0/ASID tagging rather than QEMU's software-modelled MMU, and a
+      `linuxchurn` fork/frame-reuse stress (8 workers, 120 rounds) ran clean.
+      Still OPEN: confirming the fix cures the corruption wants an 8-bit,
+      4 KiB-granule CPU, which the A76 is not. Once such hardware exists again it
+      wants linux-smoke on both a Cortex-A72-class KVM target and an Apple/HVF
+      target, then a workload with more than 255 concurrent processes that
+      previously corrupted (or hit `ENOMEM` after the guard) running clean. If
+      that CPU reports 8-bit, this fix is inert there and rolling ASID generations
+      are the alternative, scoped next.
 - [ ] Rolling ASID generations: recycle a small ASID pool across many address
       spaces using a generation counter, flushing the whole TLB when the pool
       wraps. This is the model Linux uses in `arch/arm64/mm/context.c`. Unlike
