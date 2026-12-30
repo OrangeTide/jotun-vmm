@@ -5,6 +5,20 @@ release is tagged `v<version>`.
 
 ## Unreleased
 
+### Fixed
+
+- aarch64: the guest read `O_NOFOLLOW` as `0x20000`, which is in fact aarch64's
+  `O_LARGEFILE`. musl sets `O_LARGEFILE` on every open, so the guest took every
+  aarch64 open as `O_NOFOLLOW` and returned `ELOOP` whenever a final path
+  component was a symlink. That broke opening `/proc/self/exe`,
+  `/proc/<pid>/fd/N`, `/dev/std*`, and overlay symlinks. The open-flag values
+  are now arch-specific: aarch64 keeps the legacy ARM layout (`O_DIRECTORY`
+  `0x4000`, `O_NOFOLLOW` `0x8000`, `O_LARGEFILE` `0x20000`), while x86-64 and
+  riscv64 use the asm-generic layout (`0x10000`/`0x20000`, `O_LARGEFILE`
+  `0x8000`). Commit 8e8b39e had set these unconditionally to the asm-generic
+  values to fix riscv64, which regressed aarch64. `make linux-smoke` now passes
+  62/62 on native arm64 KVM.
+
 ### Changed
 
 - `make linux-smoke` now honors a `SMOKE_USER` variable, so the smoke suite can

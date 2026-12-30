@@ -119,13 +119,21 @@
 #define O_TRUNC     0x0200
 #define O_APPEND    0x0400
 #define O_NONBLOCK  0x0800      /* non-blocking: reads/writes return EAGAIN not block */
-/* x86-64, arm64 and riscv64 agree on these: musl's x86_64 bits and its generic
- * bits (used by arm64 and riscv64) both give O_DIRECTORY 0x10000 and O_NOFOLLOW
- * 0x20000. The one difference is O_LARGEFILE, which is 0 on x86-64 but 0x8000 on
- * the asm-generic ABI, where musl sets it on every open; the guest ignores it. */
+/* O_DIRECTORY, O_NOFOLLOW and O_LARGEFILE take arch-specific values. aarch64
+ * keeps the legacy ARM layout (O_DIRECTORY 0x4000, O_NOFOLLOW 0x8000), where
+ * musl's O_LARGEFILE is 0x20000. x86-64 and riscv64 use the asm-generic layout
+ * (O_DIRECTORY 0x10000, O_NOFOLLOW 0x20000), where musl's O_LARGEFILE is 0x8000.
+ * musl sets O_LARGEFILE on every open, so the guest must not read that bit as
+ * O_NOFOLLOW: on aarch64 its 0x20000 is O_LARGEFILE, not O_NOFOLLOW. */
+#if defined(__aarch64__)
+#define O_DIRECTORY 0x4000
+#define O_NOFOLLOW  0x8000      /* do not follow a symlink at the final component */
+#define O_LARGEFILE 0x20000     /* musl sets this on every aarch64 open */
+#else
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW  0x20000     /* do not follow a symlink at the final component */
-#define O_LARGEFILE 0x8000      /* musl sets this on every asm-generic open */
+#define O_LARGEFILE 0x8000      /* musl sets this on every x86-64/riscv64 open */
+#endif
 #define O_CLOEXEC   0x80000     /* close this fd on execve */
 #define FD_CLOEXEC  1           /* the fcntl F_GETFD/F_SETFD close-on-exec bit */
 
